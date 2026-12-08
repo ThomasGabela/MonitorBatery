@@ -44,6 +44,21 @@ progreso y después el informe en tu navegador.
   botón «Ver todo el detalle de esta sesión» para la cronología, la batería cada 20 minutos, las
   temperaturas, los FPS, la memoria, los programas que se abrieron (y cómo desinstalarlos si no
   los quieres) y los avisos de Windows.
+- ¿Es de fiar?: de cada programa que se ejecutó dice qué es en palabras sencillas (por ejemplo,
+  audiodg.exe es el motor de audio de Windows y MsMpEng.exe el antivirus Microsoft Defender), su
+  marca, su firma digital y un veredicto:
+    Fiable               lleva la firma digital válida de quien lo hizo
+    Probablemente fiable proceso protegido de Windows, app de la Store o programa instalado sin
+                         firma (habitual en juegos)
+    Revisar              sin firma y sin un programa instalado detrás, o programa no deseado que
+                         suele llegar escondido en otros instaladores
+    SOSPECHOSO           imita un proceso de Windows (svchost.exe que no es de Microsoft, nombres
+                         casi iguales como scvhost.exe), tiene la firma rota, o no tiene firma y se
+                         ejecutó desde una carpeta temporal o de Descargas
+  Los sospechosos salen arriba como avisos graves y con el filtro «Con programas sospechosos».
+  Ante la duda, clic derecho en el archivo > «Analizar con Microsoft Defender». Con el monitor como
+  administrador se comprueban casi todos; sin él, Windows no deja ver dónde están algunos procesos
+  protegidos.
 La primera vez tarda unos segundos por cada sesión; después solo analiza las nuevas. El informe se
 guarda en C:\Users\<tu usuario>\MonitorBateria\informes\informe.html y se puede abrir sin internet.
 

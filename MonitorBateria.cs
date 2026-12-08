@@ -24,6 +24,14 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
+using System.Reflection;
+
+// Lo que muestra Windows en Propiedades > Detalles (y el informe en «Qué es»)
+[assembly: AssemblyTitle("Monitor de batería y energía")]
+[assembly: AssemblyProduct("Monitor de batería y energía")]
+[assembly: AssemblyDescription("Graba la batería, el consumo, las temperaturas, los FPS y los programas abiertos")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace MonitorBateria
 {

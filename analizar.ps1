@@ -24,7 +24,7 @@ param(
 $ErrorActionPreference = 'Stop'
 try { $Host.UI.RawUI.WindowTitle = 'Informe del monitor de batería' } catch { }
 # Súbelo al cambiar el análisis: así se rehacen las sesiones guardadas
-$VersionAnalisis = 4
+$VersionAnalisis = 8
 $inv = [Globalization.CultureInfo]::InvariantCulture
 $es = New-Object Globalization.CultureInfo 'es-ES'
 $estilo = [Globalization.NumberStyles]::Float
@@ -126,6 +126,10 @@ function Html-Tabla($filas, [string[]]$columnas, [string[]]$numericas = @()) {
         foreach ($c in $columnas) {
             $clase = ''
             if ($numericas -contains $c) { $clase = ' class="n"' }
+            # El veredicto de cada programa, en color
+            if ($c -eq '¿Fiable?') {
+                switch -Wildcard ([string]$f.$c) { 'SOSPECHOSO' { $clase = ' class="v-grave"' } 'Revisar' { $clase = ' class="v-atencion"' } 'No deseado' { $clase = ' class="v-atencion"' } 'Fiable' { $clase = ' class="v-ok"' } }
+            }
             [void]$sb.Append("<td$clase>" + (Hx $f.$c) + '</td>')
         }
         [void]$sb.Append('</tr>')
@@ -134,22 +138,234 @@ function Html-Tabla($filas, [string[]]$columnas, [string[]]$numericas = @()) {
     return $sb.ToString()
 }
 
-# Firma digital de un ejecutable (se recuerda para no comprobar dos veces el mismo)
+# Firma digital de un ejecutable (se recuerda para no comprobar dos veces el mismo). Estado: Valid,
+# NotSigned, HashMismatch (el archivo cambió después de firmarlo), NoExiste, SinAcceso, etc.
 $firmas = @{}
-function Firma([string]$ruta) {
+function Firma-Info([string]$ruta) {
     if ($firmas.ContainsKey($ruta)) { return $firmas[$ruta] }
-    $res = 'no se pudo comprobar'
-    if (-not (Test-Path -LiteralPath $ruta)) { $res = 'el archivo ya no existe' }
+    $res = [pscustomobject]@{ Estado = 'Desconocido'; Firmante = ''; Texto = 'no se pudo comprobar' }
+    if (-not (Test-Path -LiteralPath $ruta)) { $res.Estado = 'NoExiste'; $res.Texto = 'el archivo ya no existe' }
     else {
         try {
-            $s = Get-AuthenticodeSignature -LiteralPath $ruta
-            if ($s.Status -eq 'Valid') { $res = 'firmado por ' + ((($s.SignerCertificate.Subject -split ', ')[0]) -replace '^CN=', '' -replace '"', '') }
-            else { $res = 'SIN FIRMA VÁLIDA (' + $s.Status + ')' }
+            $s = Get-AuthenticodeSignature -LiteralPath $ruta -ErrorAction Stop
+            $res.Estado = [string]$s.Status
+            if ($s.SignerCertificate) { $res.Firmante = (($s.SignerCertificate.Subject -split ', ')[0]) -replace '^CN=', '' -replace '"', '' }
+            switch ($res.Estado) {
+                'Valid' { $res.Texto = 'válida: ' + $res.Firmante }
+                'NotSigned' { $res.Texto = 'SIN FIRMA' }
+                'HashMismatch' { $res.Texto = 'FIRMA ROTA: el archivo cambió después de firmarlo' }
+                default { $res.Texto = 'NO VÁLIDA (' + $res.Estado + ')' }
+            }
         }
-        catch { }
+        catch {
+            # Las carpetas de los juegos de Xbox y de la Store no dejan leer sus archivos
+            if ($_.Exception -is [UnauthorizedAccessException] -or [string]$_.FullyQualifiedErrorId -like '*UnauthorizedAccess*') {
+                $res.Estado = 'SinAcceso'; $res.Texto = 'no se puede leer: carpeta protegida'
+            }
+        }
     }
     $firmas[$ruta] = $res
     return $res
+}
+function Firma([string]$ruta) { return (Firma-Info $ruta).Texto }
+
+# ------------------------------------------------------------------ ¿es de fiar cada programa?
+
+# Qué es cada proceso habitual, en palabras sencillas. Si no está aquí, se usa la descripción que trae el
+# propio archivo (que suele estar en inglés).
+$explicaciones = @{
+    'system' = 'Núcleo de Windows'; 'idle' = 'Tiempo libre del procesador (no es un programa)'; 'registry' = 'Registro de Windows cargado en memoria'
+    'memory compression' = 'Compresión de memoria de Windows'; 'secure system' = 'Seguridad del núcleo de Windows (aislamiento)'
+    'smss.exe' = 'Arranque de la sesión de Windows'; 'csrss.exe' = 'Subsistema de Windows (ventanas y consola); imprescindible'
+    'wininit.exe' = 'Inicio de Windows'; 'winlogon.exe' = 'Inicio de sesión de Windows'; 'services.exe' = 'Administrador de servicios de Windows'
+    'lsass.exe' = 'Seguridad de Windows: contraseñas e inicio de sesión'; 'lsaiso.exe' = 'Protección de credenciales de Windows'
+    'svchost.exe' = 'Contenedor de servicios de Windows (es normal que haya muchos a la vez)'
+    'explorer.exe' = 'Explorador de Windows: escritorio, barra de tareas y carpetas'; 'dwm.exe' = 'Dibuja las ventanas y efectos de Windows (Administrador de ventanas del escritorio)'
+    'audiodg.exe' = 'Motor de audio de Windows: procesa el sonido y sus efectos, aislado del resto por seguridad'
+    'conhost.exe' = 'Ventana de consola de Windows (acompaña a los programas de línea de comandos)'; 'taskhostw.exe' = 'Ejecuta tareas programadas de Windows'
+    'runtimebroker.exe' = 'Controla los permisos de las apps de la Microsoft Store'; 'sihost.exe' = 'Shell de Windows (menú Inicio, notificaciones)'
+    'fontdrvhost.exe' = 'Controlador de fuentes de Windows'; 'ctfmon.exe' = 'Teclado, idiomas y escritura de Windows'
+    'dllhost.exe' = 'Componentes de Windows (miniaturas, vistas previas...)'; 'rundll32.exe' = 'Ejecuta funciones de Windows por encargo de otros programas'
+    'spoolsv.exe' = 'Cola de impresión de Windows'; 'searchindexer.exe' = 'Indexador de búsqueda de Windows'; 'searchhost.exe' = 'Búsqueda de la barra de tareas de Windows'
+    'searchapp.exe' = 'Búsqueda de la barra de tareas de Windows'; 'searchprotocolhost.exe' = 'Indexador de búsqueda de Windows'; 'searchfilterhost.exe' = 'Indexador de búsqueda de Windows'
+    'startmenuexperiencehost.exe' = 'Menú Inicio de Windows'; 'shellexperiencehost.exe' = 'Paneles de Windows (reloj, centro de actividades)'
+    'shellhost.exe' = 'Paneles de Windows (configuración rápida)'; 'textinputhost.exe' = 'Teclado táctil, emojis y escritura de Windows'
+    'applicationframehost.exe' = 'Marco de ventana de las apps de la Microsoft Store'; 'wmiprvse.exe' = 'Información del sistema para otros programas (WMI)'
+    'msmpeng.exe' = 'Antivirus Microsoft Defender: analiza los archivos en tiempo real'; 'nissrv.exe' = 'Microsoft Defender: protección de red'
+    'mpdefendercoreservice.exe' = 'Microsoft Defender: servicio principal'; 'mpcmdrun.exe' = 'Microsoft Defender: análisis y actualizaciones'
+    'securityhealthservice.exe' = 'Seguridad de Windows: estado de la protección'; 'securityhealthsystray.exe' = 'Icono de Seguridad de Windows'
+    'smartscreen.exe' = 'Windows SmartScreen: avisa de programas y webs peligrosas'; 'msiexec.exe' = 'Instalador de Windows (instala o desinstala programas)'
+    'werfault.exe' = 'Informe de errores de Windows (aparece cuando algo falla)'; 'wermgr.exe' = 'Informe de errores de Windows'
+    'backgroundtaskhost.exe' = 'Tareas en segundo plano de las apps de la Store'; 'taskmgr.exe' = 'Administrador de tareas'
+    'cmd.exe' = 'Símbolo del sistema (consola de comandos)'; 'powershell.exe' = 'PowerShell (consola de comandos y scripts)'; 'pwsh.exe' = 'PowerShell 7 (consola de comandos y scripts)'
+    'mshta.exe' = 'Ejecuta aplicaciones HTML de Windows (casi nadie lo usa; algunos virus sí)'; 'wscript.exe' = 'Ejecuta scripts de Windows (.vbs, .js)'
+    'cscript.exe' = 'Ejecuta scripts de Windows (.vbs, .js)'; 'regsvr32.exe' = 'Registra componentes de Windows'
+    'tiworker.exe' = 'Windows Update: instala actualizaciones'; 'trustedinstaller.exe' = 'Windows Update: instalador de módulos'
+    'usocoreworker.exe' = 'Windows Update: busca actualizaciones'; 'mousocoreworker.exe' = 'Windows Update: busca actualizaciones'
+    'compattelrunner.exe' = 'Diagnóstico y compatibilidad de Windows'; 'sppsvc.exe' = 'Activación de la licencia de Windows'
+    'wudfhost.exe' = 'Controladores de dispositivos de Windows'; 'dashost.exe' = 'Emparejamiento de dispositivos (Bluetooth, etc.)'
+    'lockapp.exe' = 'Pantalla de bloqueo de Windows'; 'widgets.exe' = 'Widgets de Windows'; 'widgetservice.exe' = 'Widgets de Windows'
+    'phoneexperiencehost.exe' = 'Vincular al teléfono (Phone Link)'; 'gamebar.exe' = 'Barra de juego de Xbox (Win + G)'; 'gamebarftserver.exe' = 'Barra de juego de Xbox'
+    'gamingservices.exe' = 'Servicios de juegos de Xbox y la Store'; 'gameinputsvc.exe' = 'Mandos y teclados para juegos (GameInput de Microsoft)'
+    'msedge.exe' = 'Navegador Microsoft Edge'; 'msedgewebview2.exe' = 'Componente de Edge que usan otras apps para mostrar contenido web'
+    'onedrive.exe' = 'OneDrive: sincroniza tus archivos con la nube de Microsoft'; 'ms-teams.exe' = 'Microsoft Teams'; 'teams.exe' = 'Microsoft Teams'
+    'chrome.exe' = 'Navegador Google Chrome'; 'firefox.exe' = 'Navegador Mozilla Firefox'; 'opera.exe' = 'Navegador Opera'; 'brave.exe' = 'Navegador Brave'
+    'discord.exe' = 'Discord: chat de voz y texto'; 'spotify.exe' = 'Spotify: música'; 'whatsapp.exe' = 'WhatsApp'; 'zoom.exe' = 'Zoom: videollamadas'
+    'steam.exe' = 'Steam: tienda y lanzador de juegos de Valve'; 'steamwebhelper.exe' = 'Steam: muestra la tienda y la biblioteca (navegador interno)'
+    'steamservice.exe' = 'Steam: servicio de instalación'; 'gameoverlayui.exe' = 'Superposición de Steam dentro de los juegos'
+    'epicgameslauncher.exe' = 'Lanzador de Epic Games'; 'epicwebhelper.exe' = 'Lanzador de Epic Games (navegador interno)'
+    'wallpaper64.exe' = 'Wallpaper Engine: fondos de pantalla animados'; 'wallpaper32.exe' = 'Wallpaper Engine: fondos de pantalla animados'
+    'webwallpaper32.exe' = 'Wallpaper Engine: fondos animados hechos con páginas web'
+    'nvcontainer.exe' = 'Servicios de NVIDIA (controlador y NVIDIA App)'; 'nvidia overlay.exe' = 'Superposición de NVIDIA (capturas, grabación, rendimiento)'
+    'nvidia app.exe' = 'NVIDIA App: controladores y ajustes de la tarjeta gráfica'; 'nvdisplay.container.exe' = 'Servicios del controlador de NVIDIA'
+    'nvidia-smi.exe' = 'Herramienta de NVIDIA que usa el monitor para leer la tarjeta gráfica'; 'nvsphelper64.exe' = 'Grabación de NVIDIA (ShadowPlay)'
+    'razer synapse 3.exe' = 'Razer Synapse: configuración de ratones y teclados Razer'; 'lghub.exe' = 'Logitech G HUB: configuración de periféricos Logitech'
+    'icue.exe' = 'Corsair iCUE: configuración de periféricos Corsair'; 'msi.centralserver.exe' = 'MSI Center: ajustes del portátil MSI'
+    'msiafterburner.exe' = 'MSI Afterburner: ajustes y monitor de la tarjeta gráfica'; 'rtss.exe' = 'RivaTuner: contador de FPS en pantalla'
+    'obs64.exe' = 'OBS Studio: grabación y streaming'; 'vgc.exe' = 'Riot Vanguard: antitrampas de Valorant y League of Legends'
+    'vgtray.exe' = 'Riot Vanguard: icono del antitrampas'; 'easyanticheat.exe' = 'Easy Anti-Cheat: antitrampas de varios juegos'
+    'rtkauduservice64.exe' = 'Servicio de audio Realtek'; 'igfxem.exe' = 'Gráficos Intel'; 'java.exe' = 'Java (lo usan Minecraft y otros programas)'
+    'javaw.exe' = 'Java (lo usan Minecraft y otros programas)'; 'python.exe' = 'Python (lenguaje de programación)'; 'node.exe' = 'Node.js (lenguaje de programación)'
+    'code.exe' = 'Visual Studio Code: editor de código'; 'claude.exe' = 'Aplicación de Claude (Anthropic)'
+    'holdemmanager.server.exe' = 'Holdem Manager: análisis de partidas de póker'; 'postgres.exe' = 'Base de datos PostgreSQL (la usan Holdem Manager y otros programas)'
+    'monitorbateria.exe' = 'Este monitor de batería'
+}
+
+# Procesos de Windows que los virus imitan: el de verdad siempre lleva la firma de Microsoft
+$procesosWindows = @('svchost.exe', 'csrss.exe', 'lsass.exe', 'services.exe', 'winlogon.exe', 'wininit.exe', 'smss.exe', 'explorer.exe', 'dwm.exe',
+    'audiodg.exe', 'conhost.exe', 'taskhostw.exe', 'runtimebroker.exe', 'spoolsv.exe', 'sihost.exe', 'ctfmon.exe', 'dllhost.exe', 'rundll32.exe',
+    'searchindexer.exe', 'msmpeng.exe', 'lsaiso.exe', 'fontdrvhost.exe', 'wmiprvse.exe', 'taskmgr.exe', 'regsvr32.exe', 'mshta.exe', 'wscript.exe',
+    'cscript.exe', 'msiexec.exe', 'werfault.exe', 'smartscreen.exe', 'securityhealthservice.exe', 'backgroundtaskhost.exe')
+
+# Procesos de Windows que sin permisos de administrador no dejan leer su ubicación: es normal
+$protegidosWindows = $procesosWindows + @('system', 'registry', 'memory compression', 'secure system', 'idle', 'nissrv.exe', 'mpdefendercoreservice.exe',
+    'sgrmbroker.exe', 'wudfhost.exe', 'dashost.exe', 'sppsvc.exe', 'searchprotocolhost.exe', 'searchfilterhost.exe', 'tiworker.exe', 'trustedinstaller.exe',
+    'usocoreworker.exe', 'mousocoreworker.exe', 'compattelrunner.exe', 'securityhealthsystray.exe', 'wermgr.exe')
+$sinQue = 'el archivo no lo indica'
+$sinMarca = 'sin marca'
+
+# "svchost.exe (Contenedor de servicios...; marca: Microsoft Corporation)", sin lo que no se sabe
+function Describir-Programa($e) {
+    $extra = @()
+    if ($e.Que -and $e.Que -ne $sinQue -and $e.Que -ne 'desconocido') { $extra += $e.Que }
+    if ($e.Marca -and $e.Marca -ne $sinMarca -and $e.Marca -ne 'desconocida') { $extra += 'marca: ' + $e.Marca }
+    if ($extra.Count -gt 0) { return $e.Nombre + ' (' + ($extra -join '; ') + ')' }
+    return $e.Nombre + ' (sin descripción ni marca)'
+}
+
+# Cuántas letras hay que cambiar, quitar, poner o intercambiar para pasar de un nombre a otro
+# (para detectar imitaciones como svch0st.exe o scvhost.exe)
+function Distancia([string]$a, [string]$b) {
+    $m = $b.Length + 1   # tabla de (a+1) x (b+1) guardada en una sola fila
+    $d = New-Object 'int[]' (($a.Length + 1) * $m)
+    for ($i = 0; $i -le $a.Length; $i++) { $d[$i * $m] = $i }
+    for ($j = 0; $j -le $b.Length; $j++) { $d[$j] = $j }
+    for ($i = 1; $i -le $a.Length; $i++) {
+        for ($j = 1; $j -le $b.Length; $j++) {
+            $coste = 1
+            if ($a[$i - 1] -ceq $b[$j - 1]) { $coste = 0 }
+            $arriba = $d[($i - 1) * $m + $j] + 1
+            $izquierda = $d[$i * $m + $j - 1] + 1
+            $diagonal = $d[($i - 1) * $m + $j - 1] + $coste
+            $v = [math]::Min([math]::Min($arriba, $izquierda), $diagonal)
+            # Dos letras seguidas intercambiadas cuentan como un solo cambio
+            if ($i -gt 1 -and $j -gt 1 -and $a[$i - 1] -ceq $b[$j - 2] -and $a[$i - 2] -ceq $b[$j - 1]) { $v = [math]::Min($v, $d[($i - 2) * $m + $j - 2] + 1) }
+            $d[$i * $m + $j] = $v
+        }
+    }
+    return $d[$a.Length * $m + $b.Length]
+}
+
+# Qué es un programa, de qué marca, su firma digital y si es de fiar. Nivel: ok, info, atencion o grave.
+$evaluaciones = @{}
+function Evaluar([string]$nombre, [string]$ruta) {
+    $clave = $nombre + '|' + $ruta
+    if ($evaluaciones.ContainsKey($clave)) { return $evaluaciones[$clave] }
+    $n = $nombre.ToLowerInvariant()
+    $ev = [pscustomobject]@{ Nombre = $nombre; Ruta = $ruta; Que = [string]$explicaciones[$n]; Marca = ''; Firma = ''; Nivel = 'info'; Veredicto = ''; Motivo = '' }
+    $esNombreWin = $procesosWindows -contains $n
+    if (-not $ruta) {
+        $ev.Firma = 'sin comprobar: no consta su ubicación'
+        if ($protegidosWindows -contains $n) {
+            $ev.Marca = 'Microsoft (parte de Windows)'; $ev.Veredicto = 'Probablemente fiable'
+            $ev.Motivo = 'proceso protegido de Windows: sin permisos de administrador Windows no deja leer su ubicación, y es normal'
+        }
+        else {
+            $ev.Marca = 'desconocida'; $ev.Veredicto = 'No se pudo comprobar'
+            $ev.Motivo = 'no consta su ubicación (proceso protegido o sesión de una versión anterior del monitor); con el monitor como administrador se obtienen casi todas'
+        }
+        if ($ev.Que -eq '') { $ev.Que = 'desconocido' }
+        $evaluaciones[$clave] = $ev
+        return $ev
+    }
+    $fi = Firma-Info $ruta
+    $ev.Firma = $fi.Texto
+    if ($fi.Estado -ne 'NoExiste' -and $fi.Estado -ne 'SinAcceso') {
+        try {
+            $v = [Diagnostics.FileVersionInfo]::GetVersionInfo($ruta)
+            if ($ev.Que -eq '') { $ev.Que = ([string]$v.FileDescription).Trim() }
+            if ($ev.Que -eq '') { $ev.Que = ([string]$v.ProductName).Trim() }
+            $ev.Marca = ([string]$v.CompanyName).Trim()
+            # Sin empresa en el archivo: quien lo firmó y, si no, su línea de copyright
+            if ($ev.Marca -eq '' -and $fi.Firmante) { $ev.Marca = $fi.Firmante }
+            if ($ev.Marca -eq '') { $ev.Marca = ([string]$v.LegalCopyright).Trim() }
+        }
+        catch { }
+    }
+    if ($ev.Marca -eq '' -and $fi.Firmante) { $ev.Marca = $fi.Firmante }
+    $id = Identificar $ruta
+    $tipo = ''
+    if ($id -ne $null) { $tipo = $id.Tipo }
+    $deMicrosoft = $fi.Estado -eq 'Valid' -and $fi.Firmante -match '^Microsoft'
+    # Sitios donde no suele haber programas: temporales, descargas, la carpeta pública, la papelera, o sueltos
+    # en la raíz de un disco, de AppData\Roaming o de ProgramData
+    $rutaRara = $ruta -match '(?i)\\AppData\\Local\\Temp\\|\\Downloads\\|\\Descargas\\|\\Users\\Public\\|\\\$Recycle\.Bin\\|^[a-z]:\\[^\\]+\.exe$|\\AppData\\Roaming\\[^\\]+\.exe$|\\ProgramData\\[^\\]+\.exe$'
+    $parecido = ''
+    if (-not $esNombreWin -and $n.Length -ge 9) {
+        foreach ($w in $procesosWindows) {
+            if ($w.Length -ge 9 -and [math]::Abs($w.Length - $n.Length) -le 1 -and (Distancia $n $w) -eq 1) { $parecido = $w; break }
+        }
+    }
+
+    if ($fi.Estado -eq 'HashMismatch') {
+        $ev.Nivel = 'grave'; $ev.Veredicto = 'SOSPECHOSO'; $ev.Motivo = 'la firma digital está rota: el archivo se modificó después de firmarlo'
+    }
+    elseif ($esNombreWin -and -not $deMicrosoft -and $fi.Estado -ne 'NoExiste' -and $fi.Estado -ne 'SinAcceso') {
+        $ev.Nivel = 'grave'; $ev.Veredicto = 'SOSPECHOSO'; $ev.Motivo = 'se llama como un proceso de Windows pero no lleva la firma de Microsoft: así se camuflan los virus'
+        $ev.Que = 'se hace pasar por: ' + $explicaciones[$n]
+    }
+    elseif ($parecido -and -not $deMicrosoft) {
+        $ev.Nivel = 'grave'; $ev.Veredicto = 'SOSPECHOSO'; $ev.Motivo = 'su nombre es casi igual al de ' + $parecido + ' de Windows: un truco típico de los virus'
+    }
+    elseif ($fi.Estado -eq 'Valid') {
+        $ev.Nivel = 'ok'; $ev.Veredicto = 'Fiable'; $ev.Motivo = 'firma digital válida de ' + $fi.Firmante
+        if ($rutaRara) { $ev.Nivel = 'info'; $ev.Veredicto = 'Probablemente fiable'; $ev.Motivo += '; se ejecutó desde una carpeta temporal o de descargas (habitual en instaladores)' }
+    }
+    elseif ($fi.Estado -eq 'NoExiste') { $ev.Veredicto = 'No se pudo comprobar'; $ev.Motivo = 'el archivo ya no existe (se borró o se desinstaló)' }
+    elseif ($fi.Estado -eq 'SinAcceso') {
+        if ($ruta -match '(?i)\\WindowsApps\\|\\XboxGames\\|^[a-z]:\\Xbox\\') { $ev.Veredicto = 'Probablemente fiable'; $ev.Motivo = 'app o juego de la Microsoft Store o de Xbox: su carpeta está protegida y no se puede leer' }
+        else { $ev.Veredicto = 'No se pudo comprobar'; $ev.Motivo = 'su carpeta está protegida y no se puede leer' }
+    }
+    elseif ($rutaRara) {
+        $ev.Nivel = 'grave'; $ev.Veredicto = 'SOSPECHOSO'; $ev.Motivo = 'no tiene firma digital válida y se ejecutó desde una carpeta temporal, de descargas o pública'
+    }
+    elseif ($n -eq 'monitorbateria.exe' -and (Test-Path -LiteralPath (Join-Path ([IO.Path]::GetDirectoryName($ruta)) 'analizar.ps1'))) {
+        $ev.Veredicto = 'Probablemente fiable'; $ev.Motivo = 'es este monitor de batería: no lleva firma digital porque es un programa casero'
+    }
+    elseif ($tipo -eq 'instalado' -or $tipo -eq 'store') {
+        $ev.Veredicto = 'Probablemente fiable'; $ev.Motivo = 'no tiene firma digital, pero pertenece a «' + $id.Programa + '» (habitual en juegos y programas pequeños)'
+    }
+    elseif ($tipo -eq 'windows' -or $tipo -eq 'controlador') {
+        $ev.Nivel = 'atencion'; $ev.Veredicto = 'Revisar'; $ev.Motivo = 'está en la carpeta de Windows o de un controlador, pero sin firma digital válida'
+    }
+    else { $ev.Nivel = 'atencion'; $ev.Veredicto = 'Revisar'; $ev.Motivo = 'no tiene firma digital válida ni un programa instalado detrás' }
+    if ($ev.Nivel -ne 'grave' -and ($nombre -match $patronNoDeseados -or $ruta -match $patronNoDeseados)) {
+        $ev.Nivel = 'atencion'; $ev.Veredicto = 'No deseado'; $ev.Motivo = 'suele llegar escondido en el instalador de otro programa (programa no deseado)'
+    }
+    if ($ev.Que -eq '') { $ev.Que = $sinQue }
+    if ($ev.Marca -eq '') { $ev.Marca = $sinMarca }
+    $evaluaciones[$clave] = $ev
+    return $ev
 }
 
 # ------------------------------------------------------------------ programas instalados
@@ -732,6 +948,18 @@ function Analizar-Sesion($ses) {
         if ($lr -eq $null -or $lr.Count -eq 0) { return '' }
         return Texto-Programa (Identificar $lr[0])
     }
+    # Qué es, marca, firma y si es de fiar; con varias ubicaciones para el mismo nombre, la peor
+    $ordenNivel = @{ grave = 0; atencion = 1; info = 2; ok = 3 }
+    function Eval-Nombre([string]$nombre) {
+        $lr = $rutasPorNombre[$nombre]
+        if ($lr -eq $null -or $lr.Count -eq 0) { return (Evaluar $nombre '') }
+        $peor = $null
+        foreach ($ru in $lr) {
+            $e = Evaluar $nombre $ru
+            if ($peor -eq $null -or $ordenNivel[$e.Nivel] -lt $ordenNivel[$peor.Nivel]) { $peor = $e }
+        }
+        return $peor
+    }
 
     # --- procesos.csv: aplicaciones y procesos en segundo plano
     $grupos = @{}; $fondo = @{}
@@ -782,12 +1010,16 @@ function Analizar-Sesion($ses) {
     $nTotDiv = [math]::Max(1, $nTot)
     $tablaApps = @(foreach ($nom in $grupos.Keys) {
         $g = $grupos[$nom]
-        [pscustomobject]@{ Aplicación = $nom; 'Tiempo abierta' = (Dur ($g.N * $intProc)); 'CPU media' = (Fmt ($g.SumCpu / $nTotDiv) 1 ' %'); 'CPU máxima' = (Fmt $g.MaxCpu 0 ' %'); 'Memoria máx.' = (Fmt $g.MaxPriv 0 ' MB'); 'Procesos' = $g.MaxInst; Ubicación = (Ubicacion $nom); 'Programa instalado' = (Programa-De $nom); _Cpu = $g.SumCpu }
+        $e = Eval-Nombre $nom
+        [pscustomobject]@{ Aplicación = $nom; 'Qué es' = $e.Que; Marca = $e.Marca; 'Firma digital' = $e.Firma; '¿Fiable?' = $e.Veredicto
+            'Tiempo abierta' = (Dur ($g.N * $intProc)); 'CPU media' = (Fmt ($g.SumCpu / $nTotDiv) 1 ' %'); 'CPU máxima' = (Fmt $g.MaxCpu 0 ' %'); 'Memoria máx.' = (Fmt $g.MaxPriv 0 ' MB'); 'Procesos' = $g.MaxInst; Ubicación = (Ubicacion $nom); 'Programa instalado' = (Programa-De $nom); _Cpu = $g.SumCpu }
     }) | Sort-Object _Cpu -Descending
     $tablaFondo = @(foreach ($nom in $fondo.Keys) {
         if ($grupos.ContainsKey($nom) -or $nom -eq 'System' -or $nom -eq 'Idle') { continue }
         $g = $fondo[$nom]
-        [pscustomobject]@{ Proceso = $nom; 'Veces entre los que más CPU usaban' = $g.N; 'CPU media' = (Fmt ($g.SumCpu / $nTotDiv) 2 ' %'); 'CPU máxima' = (Fmt $g.MaxCpu 1 ' %'); 'Memoria máx.' = (Fmt $g.MaxPriv 0 ' MB'); Ubicación = (Ubicacion $nom); 'Programa instalado' = (Programa-De $nom); _Cpu = $g.SumCpu }
+        $e = Eval-Nombre $nom
+        [pscustomobject]@{ Proceso = $nom; 'Qué es' = $e.Que; Marca = $e.Marca; 'Firma digital' = $e.Firma; '¿Fiable?' = $e.Veredicto
+            'Veces entre los que más CPU usaban' = $g.N; 'CPU media' = (Fmt ($g.SumCpu / $nTotDiv) 2 ' %'); 'CPU máxima' = (Fmt $g.MaxCpu 1 ' %'); 'Memoria máx.' = (Fmt $g.MaxPriv 0 ' MB'); Ubicación = (Ubicacion $nom); 'Programa instalado' = (Programa-De $nom); _Cpu = $g.SumCpu }
     }) | Sort-Object _Cpu -Descending
 
     # --- procesos que se abrieron y cerraron
@@ -833,21 +1065,30 @@ function Analizar-Sesion($ses) {
         $o = $lanz[$clave]
         if ($o.Inicios -eq 0) { continue }
         $padres = ($o.Padres.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 2 | ForEach-Object { $_.Key }) -join ', '
-        $firma = ''
-        # Las apps de Microsoft Store van firmadas como paquete, no archivo por archivo
-        if ($o.Ruta -match '^(?i)C:\\Program Files\\WindowsApps\\') { $firma = 'app de Microsoft Store' }
-        elseif ($o.Ruta -and $o.Ruta -notmatch '^(?i)C:\\Windows\\') { $firma = Firma $o.Ruta }
+        if ($o.Ruta) { $e = Evaluar $o.Nombre $o.Ruta } else { $e = Eval-Nombre $o.Nombre }   # sin ruta: la que se sepa por otro lado
         $id = Identificar $o.Ruta
         $como = ''
         if ($id -ne $null) { $como = $id.Como }
-        $tipo = ''
-        if ($id -ne $null) { $tipo = $id.Tipo }
-        [pscustomobject]@{ Programa = $o.Nombre; Veces = $o.Inicios; 'Duraron < 2 s' = $o.Fugaces; 'Lo abrió' = $padres; Ubicación = $o.Ruta; 'Programa instalado' = (Texto-Programa $id); Firma = $firma; 'Cómo quitarlo' = $como; _N = $o.Inicios; _Tipo = $tipo }
+        [pscustomobject]@{ Programa = $o.Nombre; 'Qué es' = $e.Que; Marca = $e.Marca; 'Firma digital' = $e.Firma; '¿Fiable?' = $e.Veredicto; Veces = $o.Inicios; 'Duraron < 2 s' = $o.Fugaces
+            'Lo abrió' = $padres; Ubicación = $o.Ruta; 'Programa instalado' = (Texto-Programa $id); 'Cómo quitarlo' = $como; _N = $o.Inicios }
     }) | Sort-Object _N -Descending
-    # Sin firma y sin un programa instalado detrás, o desde carpetas donde no suele haber programas
-    $raros = @($tablaLanz | Where-Object { ($_.Firma -like 'SIN FIRMA*' -and $_._Tipo -ne 'instalado' -and $_._Tipo -ne 'store') -or $_.Ubicación -match '(?i)\\AppData\\Local\\Temp\\|\\Downloads\\|\\Users\\Public\\' })
-    $sinFirmaConocidos = @($tablaLanz | Where-Object { $_.Firma -like 'SIN FIRMA*' -and ($_._Tipo -eq 'instalado' -or $_._Tipo -eq 'store') })
-    $noDeseados = @($tablaLanz | Where-Object { $_.Programa -match $patronNoDeseados -or $_.Ubicación -match $patronNoDeseados -or $_.'Programa instalado' -match $patronNoDeseados })
+
+    # --- ¿es de fiar todo lo que se ejecutó? Cada combinación de nombre y ubicación (y los que no tienen ubicación)
+    $revision = New-Object System.Collections.Generic.List[object]
+    $pares = @{}
+    foreach ($nom in $rutasPorNombre.Keys) { foreach ($ru in $rutasPorNombre[$nom]) { $pares[$nom + '|' + $ru] = @($nom, $ru) } }
+    foreach ($nom in @($grupos.Keys) + @($fondo.Keys)) {
+        if (-not $rutasPorNombre.ContainsKey($nom) -and $nom -ne 'Idle') { $pares[$nom + '|'] = @($nom, '') }
+    }
+    foreach ($par in $pares.Values) { $revision.Add((Evaluar $par[0] $par[1])) }
+    $sospechosos = @($revision | Where-Object { $_.Nivel -eq 'grave' })
+    $aRevisar = @($revision | Where-Object { $_.Nivel -eq 'atencion' })
+    $conFirma = @($revision | Where-Object { $_.Nivel -eq 'ok' }).Count
+    $sinFirmaConocidos = @($revision | Where-Object { $_.Nivel -eq 'info' -and $_.Motivo -like 'no tiene firma digital, pero*' })
+    $tablaRevision = @($revision | Sort-Object { $ordenNivel[$_.Nivel] }, Nombre | ForEach-Object {
+        [pscustomobject]@{ Programa = $_.Nombre; '¿Fiable?' = $_.Veredicto; 'Qué es' = $_.Que; Marca = $_.Marca; 'Firma digital' = $_.Firma; 'Por qué' = $_.Motivo
+            Ubicación = $(if ($_.Ruta) { $_.Ruta } else { '(Windows no dio la ubicación)' }) }
+    })
 
     # Programas instalados a los que pertenece todo lo que se vio ejecutarse (sin contar Windows)
     $porPrograma = @{}
@@ -988,21 +1229,26 @@ function Analizar-Sesion($ses) {
     foreach ($e in @($evWin | Where-Object { $_.Nivel -eq 'atencion' } | Group-Object Texto)) { Hallazgo 'atencion' ($e.Group[0].Hora + ' · ' + $e.Name + $(if ($e.Count -gt 1) { ' (' + $e.Count + ' veces)' } else { '' })) }
     foreach ($e in @($evWin | Where-Object { $_.Nivel -eq 'info' } | Group-Object Texto)) { Hallazgo 'info' ($e.Name + $(if ($e.Count -gt 1) { ' (' + $e.Count + ' veces)' } else { '' })) }
     if ($fallos.Count -gt 0) { Hallazgo 'atencion' ('Se cerraron por un error ' + $fallos.Count + ' procesos: ' + ((@($fallos | Group-Object Proceso | ForEach-Object { $_.Name + ' (' + $_.Count + ')' })) -join ', ') + '.') }
-    foreach ($o in $noDeseados) {
-        Hallazgo 'atencion' ('Programa no deseado activo: ' + $o.Programa + ' se ejecutó ' + $o.Veces + ' veces. Ubicación: ' + $o.Ubicación + '. Pertenece a: ' +
-            $o.'Programa instalado' + '. Si no lo instalaste a propósito, desinstálalo así: ' + $o.'Cómo quitarlo')
+    # Programas sospechosos o para revisar (ver Evaluar): qué son, de qué marca, dónde están y qué hacer
+    foreach ($e in $sospechosos) {
+        Hallazgo 'grave' ('Programa sospechoso: ' + (Describir-Programa $e) + '. Por qué: ' + $e.Motivo + '. Ubicación: ' + $e.Ruta +
+            '. Qué hacer: analízalo con el antivirus (clic derecho en el archivo > «Analizar con Microsoft Defender») y, si no sabes qué es, no lo vuelvas a abrir.')
     }
-    foreach ($o in $raros) {
-        Hallazgo 'atencion' ('Proceso a revisar: ' + $o.Programa + ', ' + $o.Firma + '. Ubicación: ' + $o.Ubicación + '. Pertenece a: ' + $o.'Programa instalado' + '. ' + $o.'Cómo quitarlo')
+    foreach ($e in $aRevisar) {
+        $id = Identificar $e.Ruta
+        Hallazgo 'atencion' ('Programa a revisar: ' + (Describir-Programa $e) + '. Por qué: ' + $e.Motivo + '. Ubicación: ' + $e.Ruta +
+            $(if ($id -ne $null) { '. Pertenece a: ' + (Texto-Programa $id) + '. Si no lo instalaste a propósito: ' + $id.Como } else { '.' }))
     }
     if ($sinFirmaConocidos.Count -gt 0) {
-        Hallazgo 'info' ('Sin firma digital, pero pertenecen a programas instalados: ' + ((@($sinFirmaConocidos | ForEach-Object { $_.Programa + ' (' + ($_.'Programa instalado' -replace ',.*$', '') + ')' })) -join ', ') + '. Es habitual en juegos.')
+        Hallazgo 'info' ('Sin firma digital, pero pertenecen a programas instalados: ' + ((@($sinFirmaConocidos | ForEach-Object { $_.Nombre } | Select-Object -Unique)) -join ', ') + '. Es habitual en juegos.')
     }
     $deTerceros = @($tablaInstalados | Where-Object { $_.Tipo -ne 'Controlador' })
     if ($deTerceros.Count -gt 0) {
         Hallazgo 'info' ('Además de Windows, se ejecutaron programas de ' + $deTerceros.Count + ' aplicaciones instaladas. En el detalle, «Programas instalados detrás de lo que se ejecutó», tienes la ubicación de cada uno y cómo desinstalarlo.')
     }
-    if ($raros.Count -eq 0 -and $tablaLanz.Count -gt 0) { Hallazgo 'ok' ('Los ' + $totalInicios + ' procesos que se abrieron tienen firma válida o son de Windows; ' + $totalFugaces + ' duraron menos de 2 segundos.') }
+    if ($sospechosos.Count -eq 0 -and $aRevisar.Count -eq 0 -and $revision.Count -gt 0) {
+        Hallazgo 'ok' ('Ningún programa sospechoso: de los ' + $revision.Count + ' programas que se vieron, ' + $conFirma + ' tienen firma digital válida y el resto son procesos protegidos de Windows o pertenecen a programas instalados. En el detalle, «¿Es de fiar lo que se ejecutó?», está cada uno con su marca y su firma.')
+    }
     # Juegos a más de 90 FPS de media (según la columna del juego de sistema.csv)
     $juegosRapidos = @($juegos | Where-Object { $_.NFps -gt 0 } | Group-Object Juego | ForEach-Object {
         $sf = ($_.Group | Measure-Object SumFps -Sum).Sum; $nf = ($_.Group | Measure-Object NFps -Sum).Sum
@@ -1065,8 +1311,13 @@ function Analizar-Sesion($ses) {
         [pscustomobject]@{ Juego = $jj.Juego; Desde = $jj.Desde.ToString('HH:mm'); Hasta = $jj.Hasta.ToString('HH:mm'); Duración = (Dur ($jj.Hasta - $jj.Desde).TotalSeconds); 'FPS medio' = $fpsTxt; 'CPU+GPU medio' = (Fmt ($jj.SumW / [math]::Max(1, $jj.NW)) 0 ' W'); 'GPU máx.' = (Fmt (Pos $jj.MaxGT) 0 ' °C') }
     })
     [void]$sbR.Append('<div><h3>Juegos</h3>' + (Html-Tabla $tablaJuegos @('Juego', 'Desde', 'Hasta', 'Duración', 'FPS medio', 'CPU+GPU medio', 'GPU máx.') @('FPS medio', 'CPU+GPU medio', 'GPU máx.')) + '</div></div>')
-    [void]$sbR.Append('<h3>Aplicaciones abiertas</h3>' + (Html-Tabla @($tablaApps | Select-Object -First 10) @('Aplicación', 'Tiempo abierta', 'CPU media', 'Memoria máx.', 'Ubicación') @('CPU media', 'Memoria máx.')))
-    [void]$sbR.Append('<h3>En segundo plano (los que más CPU usaron)</h3>' + (Html-Tabla @($tablaFondo | Select-Object -First 10) @('Proceso', 'CPU media', 'CPU máxima', 'Memoria máx.', 'Ubicación') @('CPU media', 'CPU máxima', 'Memoria máx.')))
+    $notaFiable = '<p class="tenue">«Qué es» y «Marca» salen del propio archivo; la firma digital la comprueba Windows. «Fiable» = firma válida de quien lo hizo.</p>'
+    [void]$sbR.Append('<h3>Aplicaciones abiertas</h3>' + $notaFiable + (Html-Tabla @($tablaApps | Select-Object -First 10) @('Aplicación', 'Qué es', 'Marca', 'Firma digital', '¿Fiable?', 'Tiempo abierta', 'CPU media', 'Memoria máx.', 'Ubicación') @('CPU media', 'Memoria máx.')))
+    [void]$sbR.Append('<h3>En segundo plano (los que más CPU usaron)</h3>' + (Html-Tabla @($tablaFondo | Select-Object -First 10) @('Proceso', 'Qué es', 'Marca', 'Firma digital', '¿Fiable?', 'CPU media', 'CPU máxima', 'Memoria máx.', 'Ubicación') @('CPU media', 'CPU máxima', 'Memoria máx.')))
+    $alerta = @($tablaRevision | Where-Object { $_.'¿Fiable?' -eq 'SOSPECHOSO' -or $_.'¿Fiable?' -eq 'Revisar' -or $_.'¿Fiable?' -eq 'No deseado' })
+    if ($alerta.Count -gt 0) {
+        [void]$sbR.Append('<h3>Programas sospechosos o para revisar</h3>' + (Html-Tabla $alerta @('Programa', '¿Fiable?', 'Qué es', 'Marca', 'Firma digital', 'Por qué', 'Ubicación')))
+    }
 
     # ================================================================== detalle (HTML)
 
@@ -1109,12 +1360,19 @@ function Analizar-Sesion($ses) {
     if ($enRamMin.Count -gt 0) { $htmlMem += '<h4>Lo que más memoria ocupaba en ese momento</h4>' + (Html-Tabla @($enRamMin | Sort-Object _Priv -Descending | Select-Object -First 10) @('Aplicación', 'Instancias', 'Memoria privada', 'En RAM') @('Instancias', 'Memoria privada', 'En RAM')) }
     Seccion 'Memoria' $htmlMem
 
+    Seccion ('¿Es de fiar lo que se ejecutó? (' + $revision.Count + ' programas: ' + $sospechosos.Count + ' sospechosos, ' + $aRevisar.Count + ' para revisar)') (
+        '<p class="tenue">Todo lo que se vio funcionar durante la sesión, lo más preocupante primero. «Fiable»: lleva la firma digital válida de quien lo hizo. ' +
+        '«Probablemente fiable»: proceso protegido de Windows, app de la Store o programa instalado sin firma (habitual en juegos). ' +
+        '«Revisar»: sin firma y sin un programa instalado detrás. «SOSPECHOSO»: imita un proceso de Windows, tiene la firma rota o no tiene firma y se ejecutó desde una carpeta temporal o de descargas. ' +
+        'Ante la duda, analízalo con el antivirus (clic derecho en el archivo > «Analizar con Microsoft Defender»).</p>' +
+        (Html-Tabla $tablaRevision @('Programa', '¿Fiable?', 'Qué es', 'Marca', 'Firma digital', 'Por qué', 'Ubicación')))
+
     Seccion 'Programas instalados detrás de lo que se ejecutó' ('<p class="tenue">A qué programa pertenece cada ejecutable que se vio funcionar (sin contar los de Windows) y cómo desinstalarlo. «Probable» quiere decir que se dedujo por la carpeta del fabricante. Antes de desinstalar algo, asegúrate de que no lo necesitas.</p>' +
         (Html-Tabla $tablaInstalados @('Programa instalado', 'Versión', 'Tipo', 'Ejecutables', 'Carpeta', 'Cómo quitarlo', 'Comando de desinstalación')))
 
-    $htmlProc = '<h4>Aplicaciones (todas las vigiladas)</h4>' + (Html-Tabla $tablaApps @('Aplicación', 'Tiempo abierta', 'CPU media', 'CPU máxima', 'Memoria máx.', 'Procesos', 'Ubicación', 'Programa instalado') @('CPU media', 'CPU máxima', 'Memoria máx.', 'Procesos'))
-    $htmlProc += '<h4>Procesos en segundo plano que usaron CPU</h4><p class="tenue">Solo se registran los que estaban entre los que más CPU usaban en cada momento.</p>' + (Html-Tabla $tablaFondo @('Proceso', 'Veces entre los que más CPU usaban', 'CPU media', 'CPU máxima', 'Memoria máx.', 'Ubicación', 'Programa instalado') @('Veces entre los que más CPU usaban', 'CPU media', 'CPU máxima', 'Memoria máx.'))
-    $htmlProc += '<h4>Programas que se abrieron (' + $totalInicios + ', ' + $totalFugaces + ' duraron menos de 2 s)</h4>' + (Html-Tabla $tablaLanz @('Programa', 'Veces', 'Duraron < 2 s', 'Lo abrió', 'Ubicación', 'Programa instalado', 'Firma', 'Cómo quitarlo') @('Veces', 'Duraron < 2 s'))
+    $htmlProc = '<h4>Aplicaciones (todas las vigiladas)</h4>' + (Html-Tabla $tablaApps @('Aplicación', 'Qué es', 'Marca', 'Firma digital', '¿Fiable?', 'Tiempo abierta', 'CPU media', 'CPU máxima', 'Memoria máx.', 'Procesos', 'Ubicación', 'Programa instalado') @('CPU media', 'CPU máxima', 'Memoria máx.', 'Procesos'))
+    $htmlProc += '<h4>Procesos en segundo plano que usaron CPU</h4><p class="tenue">Solo se registran los que estaban entre los que más CPU usaban en cada momento.</p>' + (Html-Tabla $tablaFondo @('Proceso', 'Qué es', 'Marca', 'Firma digital', '¿Fiable?', 'Veces entre los que más CPU usaban', 'CPU media', 'CPU máxima', 'Memoria máx.', 'Ubicación', 'Programa instalado') @('Veces entre los que más CPU usaban', 'CPU media', 'CPU máxima', 'Memoria máx.'))
+    $htmlProc += '<h4>Programas que se abrieron (' + $totalInicios + ', ' + $totalFugaces + ' duraron menos de 2 s)</h4>' + (Html-Tabla $tablaLanz @('Programa', 'Qué es', 'Marca', 'Firma digital', '¿Fiable?', 'Veces', 'Duraron < 2 s', 'Lo abrió', 'Ubicación', 'Programa instalado', 'Cómo quitarlo') @('Veces', 'Duraron < 2 s'))
     if ($fallos.Count -gt 0) { $htmlProc += '<h4>Procesos que se cerraron por un error</h4>' + (Html-Tabla $fallos @('Hora', 'Proceso', 'Código', 'Significado', 'Ubicación')) }
     if ($antiguo) { $htmlProc += '<p class="tenue">Sesión de una versión anterior del monitor: solo hay inicios de procesos, sin cierres.</p>' }
     Seccion 'Aplicaciones y procesos en segundo plano' $htmlProc
@@ -1156,6 +1414,7 @@ function Analizar-Sesion($ses) {
         Nombre = $ses.Nombre; Inicio = $t0; Fin = $tUlt; Duracion = $durSeg; Cierre = $cierre; NivelCierre = $nivelCierre; Abrupto = $abrupto
         Hallazgos = $hallazgos; Kpis = $kpis; Resumen = $sbR.ToString(); Detalle = $detalle.ToString()
         PctIni = $pctIni; PctFin = $pctFin; Juegos = $tiempoJuegos; SinBateria = $sinBateria; Salud = $salud; SaludFuente = $saludFuente
+        Sospechosos = @($sospechosos | ForEach-Object { $_.Nombre } | Select-Object -Unique); ARevisar = @($aRevisar | ForEach-Object { $_.Nombre } | Select-Object -Unique)
     }
 }
 # ------------------------------------------------------------------ páginas HTML
@@ -1189,11 +1448,13 @@ li.grave .chip { color: var(--gr); } li.atencion .chip { color: var(--at); } li.
 table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
 th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--linea); vertical-align: top; }
 th { color: var(--tenue); font-weight: 600; white-space: nowrap; } td.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+td:not(.n) { min-width: 110px; max-width: 420px; overflow-wrap: anywhere; }
 details { border-top: 1px solid var(--linea); } details:first-of-type { border-top: none; }
 summary { cursor: pointer; font-weight: 600; padding: 10px 0; }
 .cuerpo { padding-bottom: 12px; }
 .boton { display: inline-block; padding: 7px 14px; border-radius: 8px; background: var(--in-f); color: var(--in); font-weight: 600; text-decoration: none; }
 .boton:hover { text-decoration: underline; }
+td.v-grave { color: var(--gr); font-weight: 700; } td.v-atencion { color: var(--at); font-weight: 600; } td.v-ok { color: var(--ok); }
 
 /* Filtros: botones de radio escondidos y sus etiquetas como botones. Sin JavaScript. */
 input.f { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; pointer-events: none; }
@@ -1272,6 +1533,7 @@ function Para-Indice($a, $s, [string]$firma) {
         PctIni = [int]$a.PctIni; PctFin = [int]$a.PctFin; SinBateria = [bool]$a.SinBateria; Salud = (Num-Json $a.Salud); SaludFuente = [string]$a.SaludFuente
         Juegos = @(@($a.Juegos) | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Nombre = [string]$_.Nombre; Seg = [double]$_.Seg } })
         Hallazgos = @(@($a.Hallazgos) | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Nivel = [string]$_.Nivel; Texto = [string]$_.Texto } })
+        Sospechosos = @(@($a.Sospechosos) | Where-Object { $_ } | ForEach-Object { [string]$_ }); ARevisar = @(@($a.ARevisar) | Where-Object { $_ } | ForEach-Object { [string]$_ })
         Resumen = [string]$a.Resumen; Error = ''
     }
 }
@@ -1373,6 +1635,7 @@ try {
         if (-not $meses.Contains($mes)) { $meses[$mes] = Mayuscula $ini.ToString('MMMM yyyy', $es) }
         if ($peor -eq 'grave' -or $peor -eq 'atencion') { $clases.Add('m-revisar') } else { $clases.Add('m-bien') }
         if ($r.Abrupto) { $clases.Add('m-brusco') }
+        if (@(@($r.Sospechosos) | Where-Object { $_ }).Count -gt 0) { $clases.Add('m-sospechoso') }
         $juegosSes = @(@($r.Juegos) | Where-Object { $_ -and $_.Nombre })
         if ($juegosSes.Count -gt 0) { $clases.Add('m-juego') }
         foreach ($j in $juegosSes) { $clases.Add($claseJuego[$j.Nombre]) }
@@ -1391,6 +1654,7 @@ try {
     $filtrosM.Add(@{ Id = 'm-todas'; Texto = 'Todas'; Clase = '' })
     $filtrosM.Add(@{ Id = 'm-revisar'; Texto = 'Para revisar'; Clase = 'm-revisar' })
     $filtrosM.Add(@{ Id = 'm-brusco'; Texto = 'Con apagado brusco'; Clase = 'm-brusco' })
+    $filtrosM.Add(@{ Id = 'm-sospechoso'; Texto = 'Con programas sospechosos'; Clase = 'm-sospechoso' })
     $filtrosM.Add(@{ Id = 'm-bien'; Texto = 'Todo bien'; Clase = 'm-bien' })
     $filtrosM.Add(@{ Id = 'm-juego'; Texto = 'Jugando'; Clase = 'm-juego' })
     foreach ($jn in $listaJuegos) { $filtrosM.Add(@{ Id = $claseJuego[$jn]; Texto = $jn; Clase = $claseJuego[$jn] }) }
@@ -1442,6 +1706,12 @@ try {
         [void]$html.Append((Kpi-Html 'Sesiones' ([string]$sesiones.Count) ((Dur $totalSeg) + ' grabadas en total') ''))
         [void]$html.Append((Kpi-Html 'Apagados bruscos' ([string]$bruscos) 'con el monitor abierto' $(if ($bruscos -gt 0) { 'grave' } else { 'ok' })))
         [void]$html.Append((Kpi-Html 'Para revisar' ([string]$revisar) ('de ' + $sesiones.Count + ' sesiones tienen avisos') $(if ($revisar -gt 0) { 'atencion' } else { 'ok' })))
+        $todosSosp = @($validas | ForEach-Object { @($_.Sospechosos) } | Where-Object { $_ } | Select-Object -Unique)
+        $todosRev = @($validas | ForEach-Object { @($_.ARevisar) } | Where-Object { $_ } | Select-Object -Unique)
+        $notaSosp = 'todo lo que se ejecutó tiene firma válida o es de programas instalados'
+        if ($todosSosp.Count -gt 0) { $notaSosp = (@($todosSosp | Select-Object -First 3) -join ', ') + $(if ($todosSosp.Count -gt 3) { '...' } else { '' }) }
+        elseif ($todosRev.Count -gt 0) { $notaSosp = 'ninguno, pero ' + $todosRev.Count + ' para revisar: ' + (@($todosRev | Select-Object -First 3) -join ', ') + $(if ($todosRev.Count -gt 3) { '...' } else { '' }) }
+        [void]$html.Append((Kpi-Html 'Programas sospechosos' ([string]$todosSosp.Count) $notaSosp $(if ($todosSosp.Count -gt 0) { 'grave' } elseif ($todosRev.Count -gt 0) { 'atencion' } else { 'ok' })))
         if ($listaJuegos.Count -gt 0) {
             [void]$html.Append((Kpi-Html 'Juego más usado' $listaJuegos[0] ((Dur $tiempoJuego[$listaJuegos[0]]) + ' en total' + $(if ($listaJuegos.Count -gt 1) { ' · ' + $listaJuegos.Count + ' juegos' } else { '' })) ''))
         }
