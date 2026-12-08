@@ -1,29 +1,30 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-    Resume las sesiones del Monitor de batería y energía en un informe HTML.
+    Resume todas las sesiones del Monitor de batería y energía en un informe HTML.
 .DESCRIPTION
-    Arriba va el resumen de cada sesión: cuánto grabó, si se cerró bien, qué juegos y aplicaciones
-    se usaron y lo raro que encontró. Debajo va el detalle completo. Solo lee los registros:
-    no necesita permisos de administrador ni cambia nada del equipo.
+    informes\informe.html: una tarjeta por sesión (cuánto grabó, si se cerró bien, la batería, los
+    juegos y lo raro que encontró), con filtros que se eligen con un clic. Funciona sin internet:
+    es solo HTML y CSS.
+    informes\sesiones\: el detalle completo de cada sesión, en su propia página.
+    Cada sesión terminada se analiza una sola vez y se guarda; las siguientes veces solo se analizan
+    las nuevas y la que está en curso. Solo lee los registros: no necesita permisos de
+    administrador ni cambia nada del equipo.
 .EXAMPLE
-    .\analizar.ps1                         # sesiones de las últimas 24 horas
+    .\analizar.ps1                  # informe de todas las sesiones, y lo abre en el navegador
 .EXAMPLE
-    .\analizar.ps1 -Horas 72               # sesiones de los últimos 3 días
-.EXAMPLE
-    .\analizar.ps1 -Todas                  # todas las sesiones
-.EXAMPLE
-    .\analizar.ps1 -Sesion 2026-11-18_20-13-55
+    .\analizar.ps1 -Rehacer         # vuelve a analizar todas, sin usar lo guardado
 #>
 param(
-    [int]$Horas = 24,
-    [switch]$Todas,
-    [string]$Sesion,
-    [switch]$NoAbrir,
+    [switch]$NoAbrir,      # no abre el navegador ni espera una tecla si hay un error (pruebas)
+    [switch]$Rehacer,
     [string]$Registros = (Join-Path $env:USERPROFILE 'MonitorBateria\registros')
 )
 
 $ErrorActionPreference = 'Stop'
+try { $Host.UI.RawUI.WindowTitle = 'Informe del monitor de batería' } catch { }
+# Súbelo al cambiar el análisis: así se rehacen las sesiones guardadas
+$VersionAnalisis = 4
 $inv = [Globalization.CultureInfo]::InvariantCulture
 $es = New-Object Globalization.CultureInfo 'es-ES'
 $estilo = [Globalization.NumberStyles]::Float
@@ -101,6 +102,8 @@ function Fmt([double]$v, [int]$dec = 0, [string]$unidad = '') {
     if ([double]::IsNaN($v) -or [double]::IsInfinity($v)) { return 'n/d' }
     return $v.ToString("N$dec", $es) + $unidad
 }
+# Máximos que empiezan en 0: si siguen en 0 es que no hubo datos (p. ej. temperatura de una GPU que no es NVIDIA)
+function Pos([double]$v) { if ($v -gt 0) { return $v } return $NaN }
 function Dur([double]$seg) {
     if ([double]::IsNaN($seg)) { return 'n/d' }
     $t = [TimeSpan]::FromSeconds([math]::Round([math]::Max(0, $seg)))
@@ -288,6 +291,16 @@ function Identificar([string]$ruta) {
     return $res
 }
 
+# Lista de hallazgos (grave, atención, info, bien) en HTML
+function Html-Hallazgos($lista) {
+    $etiquetas = @{ grave = 'Grave'; atencion = 'Atención'; info = 'Info'; ok = 'Bien' }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('<ul class="hallazgos">')
+    foreach ($h in @($lista)) { [void]$sb.Append('<li class="' + $h.Nivel + '"><span class="chip">' + $etiquetas[[string]$h.Nivel] + '</span>' + (Hx $h.Texto) + '</li>') }
+    [void]$sb.Append('</ul>')
+    return $sb.ToString()
+}
+
 function Texto-Programa($id) {
     if ($id -eq $null) { return '' }
     $t = $id.Programa
@@ -376,6 +389,16 @@ function Analizar-Sesion($ses) {
     function Hallazgo([string]$nivel, [string]$texto) { $hallazgos.Add([pscustomobject]@{ Nivel = $nivel; Texto = $texto; I = $hallazgos.Count }) }
     function Kpi([string]$etiqueta, [string]$valor, [string]$nota, [string]$nivel) { $kpis.Add([pscustomobject]@{ Etiqueta = $etiqueta; Valor = $valor; Nota = $nota; Nivel = $nivel }) }
     function Seccion([string]$titulo, [string]$html) { [void]$detalle.Append('<details><summary>' + (Hx $titulo) + '</summary><div class="cuerpo">' + $html + '</div></details>') }
+    # Sesión sin datos que analizar: solo el motivo
+    function Sin-Datos([string]$motivo) {
+        Hallazgo 'grave' $motivo
+        Hallazgo $nivelCierre ('Final de la sesión: ' + $cierre + '.')
+        return [pscustomobject]@{
+            Nombre = $ses.Nombre; Inicio = $ses.Inicio; Fin = $ses.Fin; Duracion = 0; Cierre = $cierre; NivelCierre = $nivelCierre; Abrupto = $abrupto
+            Hallazgos = @($hallazgos); Kpis = @(); Resumen = (Html-Hallazgos $hallazgos); Detalle = ''; PctIni = -1; PctFin = -1; Juegos = @()
+            SinBateria = $false; Salud = $NaN
+        }
+    }
 
     # --- info.txt y FIN_DE_SESION.txt
     $info = @{}
@@ -416,10 +439,7 @@ function Analizar-Sesion($ses) {
 
     # --- sistema.csv: una pasada leyendo línea a línea
     $cs = Abrir-Csv (Join-Path $r 'sistema.csv')
-    if ($cs -eq $null) {
-        Hallazgo 'grave' 'La sesión no tiene sistema.csv: el monitor no llegó a grabar.'
-        return [pscustomobject]@{ Nombre = $ses.Nombre; Inicio = $ses.Inicio; Fin = $ses.Fin; Duracion = 0; Cierre = $cierre; NivelCierre = $nivelCierre; Abrupto = $abrupto; Hallazgos = $hallazgos; Kpis = $kpis; Resumen = ''; Detalle = '' }
-    }
+    if ($cs -eq $null) { return (Sin-Datos 'La sesión no tiene sistema.csv: el monitor no llegó a grabar.') }
     $c = $cs.Col
     function Ix([string]$nombre) { if ($c.ContainsKey($nombre)) { return [int]$c[$nombre] } return -1 }
     $iT = Ix 'fecha_hora'; $iAc = Ix 'cargador'; $iCarg = Ix 'cargando'; $iPct = Ix 'bateria_pct_windows'; $iCap = Ix 'capacidad_mwh'
@@ -549,11 +569,10 @@ function Analizar-Sesion($ses) {
     if ($jAct -ne '') { $juegos.Add([pscustomobject]@{ Juego = $jAct; Desde = $jIni; Hasta = $jFin; SumW = $jSumW; NW = $jNW; MaxGT = $jMaxGT; SumFps = $jSumFps; NFps = $jNFps }) }
 
     $n = $lTicks.Count
-    if ($n -lt 2) {
-        Hallazgo 'grave' 'La sesión casi no tiene muestras.'
-        return [pscustomobject]@{ Nombre = $ses.Nombre; Inicio = $ses.Inicio; Fin = $ses.Fin; Duracion = 0; Cierre = $cierre; NivelCierre = $nivelCierre; Abrupto = $abrupto; Hallazgos = $hallazgos; Kpis = $kpis; Resumen = ''; Detalle = '' }
-    }
+    if ($n -lt 2) { return (Sin-Datos 'La sesión casi no tiene muestras: el monitor se cerró enseguida.') }
     $durSeg = ($tUlt - $t0).TotalSeconds
+    # Un PC de escritorio (o un portátil sin batería puesta) no tiene datos de batería
+    $sinBateria = ([string]$info['Batería']) -like 'no tiene*' -or ($pctIni -lt 0 -and [double]::IsNaN($capIni))
     $esperadas = [math]::Floor($durSeg / $intervalo) + 1
     $cobertura = [math]::Min(100, 100.0 * $n / $esperadas)
 
@@ -901,7 +920,8 @@ function Analizar-Sesion($ses) {
     Hallazgo $nivelCierre ('Final de la sesión: ' + $cierre + '.')
     if ($huecos.Count -gt 0) { Hallazgo 'atencion' ('Hubo ' + $huecos.Count + ' huecos sin muestras (' + (Dur $segHuecos) + ' en total): el equipo pudo suspenderse o el monitor quedarse congelado.') }
     else { Hallazgo 'ok' ('El monitor grabó sin huecos: ' + (Fmt $n) + ' muestras en ' + (Dur $durSeg) + ' (una cada ' + $intervalo + ' s).') }
-    if (-not $esAdmin) { Hallazgo 'info' 'Sesión sin permisos de administrador: faltan los FPS, la corriente y la temperatura reales de la batería (datos de MSI), y pueden faltar procesos muy cortos.' }
+    if (-not $esAdmin) { Hallazgo 'info' 'Sesión sin permisos de administrador: faltan los FPS (y, en equipos MSI, la corriente y la temperatura reales de la batería), y pueden faltar procesos muy cortos.' }
+    if ($sinBateria) { Hallazgo 'info' 'Este equipo no tiene batería (o no la informa): se analizan el consumo, las temperaturas, los juegos y los programas.' }
 
     foreach ($e in @($evWin | Where-Object { $_.Nivel -eq 'grave' })) { Hallazgo 'grave' ($e.Hora + ' · ' + $e.Texto) }
     if ($segBatMal -gt 0) { Hallazgo 'grave' ('La batería dejó de responder durante ' + (Dur $segBatMal) + '.') }
@@ -914,12 +934,13 @@ function Analizar-Sesion($ses) {
         Hallazgo 'atencion' $txt
     }
     elseif (-not $hayMsi -and $perdidoAc -gt 200) {
-        Hallazgo 'atencion' ('Estando enchufada, la batería perdió ' + (Fmt $perdidoAc 0 ' mWh') + ' según Windows. Sin administrador no se ve la corriente real; ábrelo como administrador para saber a partir de qué consumo pasa.')
+        Hallazgo 'atencion' ('Estando enchufada, la batería perdió ' + (Fmt $perdidoAc 0 ' mWh') + ' según Windows: en algunos momentos el cargador no dio abasto.' +
+            $(if (-not $esAdmin) { ' En equipos MSI, abriendo el monitor como administrador se ve la corriente real y a partir de qué consumo pasa.' } else { '' }))
     }
     elseif ($hayMsi) { Hallazgo 'ok' 'Con el cargador conectado, la batería no tuvo que aportar energía.' }
 
     if ($segSinCargar -gt 600) {
-        Hallazgo 'atencion' ('Estuvo ' + (Dur $segSinCargar) + ' enchufada sin cargar por debajo del 95 % (llegó a ' + $pctSinCargarMin + ' %). Puede ser el modo de carga de MSI Center o que el equipo espera a bajar de cierto nivel para volver a cargar.')
+        Hallazgo 'atencion' ('Estuvo ' + (Dur $segSinCargar) + ' enchufada sin cargar por debajo del 95 % (llegó a ' + $pctSinCargarMin + ' %). Puede ser el modo de cuidado de la batería del fabricante (MSI Center, Lenovo Vantage, Armoury Crate, MyASUS...) o que el equipo espera a bajar de cierto nivel para volver a cargar.')
     }
     if ($cambiosFcc.Count -gt 0) { Hallazgo 'atencion' ('Windows cambió ' + $cambiosFcc.Count + ' veces la capacidad completa de la batería: el medidor se está recalibrando (suele pasar tras un apagado brusco).') }
     $saludWin = $NaN
@@ -940,7 +961,11 @@ function Analizar-Sesion($ses) {
             else { Hallazgo 'ok' ('Temperatura de la batería normal: entre ' + (Fmt $tempMin 1) + ' y ' + (Fmt $tempMax 1 ' °C') + '.') }
         }
     }
-    if ($voltMin -lt 10800) { Hallazgo 'atencion' ('El voltaje de la batería bajó a ' + (Fmt ($voltMin / 1000) 2 ' V') + ': muy bajo para una batería de 3 celdas.') }
+    # Voltaje bajo: menos de 3,6 V por celda (las celdas se deducen del voltaje máximo: unos 3,9 V cada una)
+    if ($voltMax -gt 0 -and $voltMin -lt [double]::MaxValue) {
+        $celdas = [math]::Max(1, [math]::Round($voltMax / 3900))
+        if ($voltMin -lt $celdas * 3600) { Hallazgo 'atencion' ('El voltaje de la batería bajó a ' + (Fmt ($voltMin / 1000) 2 ' V') + ': muy bajo para una batería de ' + $celdas + ' celdas.') }
+    }
     if ($segBat -gt 60) { Hallazgo 'info' ('Funcionó con batería (sin cargador) durante ' + (Dur $segBat) + '.') }
 
     $segFreno = 0; $segFuente = 0; $segTermica = 0
@@ -953,7 +978,7 @@ function Analizar-Sesion($ses) {
     if ($segGT86 -gt 300) { Hallazgo 'atencion' ('La GPU pasó ' + (Dur $segGT86) + ' a 86 °C o más (máximo ' + (Fmt $maxGT 1 ' °C') + ') y se limitó por temperatura ' + (Dur $segTermica) + $(if (-not [double]::IsNaN($gpuFanMax)) { ', con su ventilador al ' + (Fmt $gpuFanMax 0 ' %') } else { '' }) + '. La refrigeración va justa: limpieza del polvo, pasta térmica o limitar los FPS.') }
     if ($segFreno -gt 0) { Hallazgo 'atencion' ('La GPU activó su freno de hardware durante ' + (Dur $segFreno) + ' (temperatura o potencia al límite).') }
     if ($maxMhz -gt $mhzBase * 1.05) { Hallazgo 'info' ('El Turbo del CPU estuvo activo: llegó a ' + (Fmt $maxMhz 0 ' MHz') + '.') }
-    else { Hallazgo 'info' ('El Turbo del CPU estuvo desactivado: no pasó de ' + (Fmt $maxMhz 0 ' MHz') + '.') }
+    elseif ($maxMhz -gt 0) { Hallazgo 'info' ('El Turbo del CPU estuvo desactivado: no pasó de ' + (Fmt $maxMhz 0 ' MHz') + '.') }
     # Una fila por aplicación (la ventana de tiempo alrededor del mínimo puede tener varias lecturas)
     $enRamMin = @($enRamMin | Group-Object Aplicación | ForEach-Object { $_.Group | Sort-Object _Priv -Descending | Select-Object -First 1 })
     if ($ramMinT -ne $null -and $ramMin -lt 300) {
@@ -978,9 +1003,13 @@ function Analizar-Sesion($ses) {
         Hallazgo 'info' ('Además de Windows, se ejecutaron programas de ' + $deTerceros.Count + ' aplicaciones instaladas. En el detalle, «Programas instalados detrás de lo que se ejecutó», tienes la ubicación de cada uno y cómo desinstalarlo.')
     }
     if ($raros.Count -eq 0 -and $tablaLanz.Count -gt 0) { Hallazgo 'ok' ('Los ' + $totalInicios + ' procesos que se abrieron tienen firma válida o son de Windows; ' + $totalFugaces + ' duraron menos de 2 segundos.') }
-    $juegosRapidos = @($tablaFps | Where-Object { $_._Media -gt 90 -and $_.Proceso -match '(?i)rocketleague|aoe|reliccardinal|frostpunk' })
-    if ($juegosRapidos.Count -gt 0 -and ($mahAc -gt 20 -or $segGT86 -gt 300)) {
-        Hallazgo 'info' ('Sugerencia: ' + (($juegosRapidos | ForEach-Object { $_.Proceso + ' iba a ' + $_.'FPS medio' + ' FPS' }) -join ' y ') + '. Limitar los FPS (a 60 o 90) baja el consumo y la temperatura, y así la batería no tiene que ayudar al cargador.')
+    # Juegos a más de 90 FPS de media (según la columna del juego de sistema.csv)
+    $juegosRapidos = @($juegos | Where-Object { $_.NFps -gt 0 } | Group-Object Juego | ForEach-Object {
+        $sf = ($_.Group | Measure-Object SumFps -Sum).Sum; $nf = ($_.Group | Measure-Object NFps -Sum).Sum
+        if ($sf / $nf -gt 90) { [pscustomobject]@{ Juego = $_.Name; Fps = $sf / $nf } }
+    })
+    if ($juegosRapidos.Count -gt 0 -and ($mahAc -gt 20 -or $perdidoAc -gt 200 -or $segGT86 -gt 300)) {
+        Hallazgo 'info' ('Sugerencia: ' + (($juegosRapidos | ForEach-Object { $_.Juego + ' iba a ' + (Fmt $_.Fps 0) + ' FPS' }) -join ' y ') + '. Limitar los FPS (a 60 o 90) baja el consumo y la temperatura' + $(if ($sinBateria) { '.' } else { ', y así la batería no tiene que ayudar al cargador.' }))
     }
 
     $orden = @{ grave = 0; atencion = 1; info = 2; ok = 3 }
@@ -991,8 +1020,10 @@ function Analizar-Sesion($ses) {
     $nivelBat = ''
     if ($pctFin -lt $pctIni) { $nivelBat = 'atencion' }
     Kpi 'Grabado' (Dur $durSeg) ((Fmt $n) + ' muestras · ' + (Fmt $cobertura 1 ' %') + ' de cobertura') $(if ($huecos.Count -gt 0) { 'atencion' } else { 'ok' })
-    Kpi 'Batería' ("$pctIni % → $pctFin %") ('mín. ' + $pctMin + ' % · cargando ' + (Dur $segCarga)) $nivelBat
-    if ($hayMsi) {
+    if ($sinBateria) { Kpi 'Batería' 'no tiene' 'equipo sin batería' '' }
+    else { Kpi 'Batería' ("$pctIni % → $pctFin %") ('mín. ' + $pctMin + ' % · cargando ' + (Dur $segCarga)) $nivelBat }
+    if ($sinBateria) { }
+    elseif ($hayMsi) {
         Kpi 'Aportó enchufada' (Fmt $mahAc 0 ' mAh') ('≈ ' + (Fmt ($mahAc * 12 / 1000) 1 ' Wh') + ' · peor ' + (Fmt $maPeor 0 ' mA')) $(if ($mahAc -gt 20) { 'atencion' } else { 'ok' })
         Kpi 'Se descarga desde' $(if ($umbral) { $umbral } else { 'no se descargó' }) 'CPU+GPU, media de 10 s' $(if ($umbral) { 'atencion' } else { 'ok' })
         Kpi 'Salud (chip)' (Fmt $saludChip 1 ' %') ('Windows dice ' + (Fmt $saludWin 1 ' %')) ''
@@ -1002,7 +1033,7 @@ function Analizar-Sesion($ses) {
         Kpi 'Perdida enchufada' (Fmt $perdidoAc 0 ' mWh') 'según Windows (sin datos de MSI)' $(if ($perdidoAc -gt 200) { 'atencion' } else { '' })
     }
     Kpi 'CPU + GPU' ((Fmt ($sumW / [math]::Max(1, $nW)) 0) + ' / ' + (Fmt $maxW 0 ' W')) 'media / máxima' ''
-    Kpi 'GPU' (Fmt $maxGT 0 ' °C') ((Dur $segGT86) + ' a ≥ 86 °C') $(if ($segGT86 -gt 300) { 'atencion' } else { '' })
+    Kpi 'GPU' (Fmt (Pos $maxGT) 0 ' °C') $(if ($maxGT -gt 0) { (Dur $segGT86) + ' a ≥ 86 °C' } else { 'sin temperatura (solo GPU NVIDIA)' }) $(if ($segGT86 -gt 300) { 'atencion' } else { '' })
     Kpi 'RAM libre mínima' (Fmt $ramMin 0 ' MB') ('memoria comprometida máx. ' + (Fmt $comMax 0 ' %')) $(if ($ramMin -lt 300) { 'atencion' } else { '' })
 
     # ================================================================== resumen (HTML)
@@ -1010,10 +1041,7 @@ function Analizar-Sesion($ses) {
     $sbR = New-Object System.Text.StringBuilder
     [void]$sbR.Append('<div class="kpis">')
     foreach ($k in $kpis) { [void]$sbR.Append('<div class="kpi ' + $k.Nivel + '"><div class="e">' + (Hx $k.Etiqueta) + '</div><div class="v">' + (Hx $k.Valor) + '</div><div class="nota">' + (Hx $k.Nota) + '</div></div>') }
-    [void]$sbR.Append('</div><h3>Lo que encontró</h3><ul class="hallazgos">')
-    $etiquetas = @{ grave = 'Grave'; atencion = 'Atención'; info = 'Info'; ok = 'Bien' }
-    foreach ($h in $hallazgos) { [void]$sbR.Append('<li class="' + $h.Nivel + '"><span class="chip">' + $etiquetas[$h.Nivel] + '</span>' + (Hx $h.Texto) + '</li>') }
-    [void]$sbR.Append('</ul>')
+    [void]$sbR.Append('</div><h3>Lo que encontró</h3>' + (Html-Hallazgos $hallazgos))
 
     $consumoTxt = 'sin datos'
     if ($consumos.Count -gt 0) { $consumoTxt = 'CPU ' + (Fmt (($consumos | Measure-Object -Average).Average) 2 ' %') + ' de media (máx. ' + (Fmt (($consumos | Measure-Object -Maximum).Maximum) 2 ' %') + '), RAM hasta ' + (Fmt $ramMonitor 0 ' MB') }
@@ -1034,7 +1062,7 @@ function Analizar-Sesion($ses) {
     $tablaJuegos = @(foreach ($jj in $juegos) {
         $fpsTxt = 'n/d'
         if ($jj.NFps -gt 0) { $fpsTxt = Fmt ($jj.SumFps / $jj.NFps) 0 }
-        [pscustomobject]@{ Juego = $jj.Juego; Desde = $jj.Desde.ToString('HH:mm'); Hasta = $jj.Hasta.ToString('HH:mm'); Duración = (Dur ($jj.Hasta - $jj.Desde).TotalSeconds); 'FPS medio' = $fpsTxt; 'CPU+GPU medio' = (Fmt ($jj.SumW / [math]::Max(1, $jj.NW)) 0 ' W'); 'GPU máx.' = (Fmt $jj.MaxGT 0 ' °C') }
+        [pscustomobject]@{ Juego = $jj.Juego; Desde = $jj.Desde.ToString('HH:mm'); Hasta = $jj.Hasta.ToString('HH:mm'); Duración = (Dur ($jj.Hasta - $jj.Desde).TotalSeconds); 'FPS medio' = $fpsTxt; 'CPU+GPU medio' = (Fmt ($jj.SumW / [math]::Max(1, $jj.NW)) 0 ' W'); 'GPU máx.' = (Fmt (Pos $jj.MaxGT) 0 ' °C') }
     })
     [void]$sbR.Append('<div><h3>Juegos</h3>' + (Html-Tabla $tablaJuegos @('Juego', 'Desde', 'Hasta', 'Duración', 'FPS medio', 'CPU+GPU medio', 'GPU máx.') @('FPS medio', 'CPU+GPU medio', 'GPU máx.')) + '</div></div>')
     [void]$sbR.Append('<h3>Aplicaciones abiertas</h3>' + (Html-Tabla @($tablaApps | Select-Object -First 10) @('Aplicación', 'Tiempo abierta', 'CPU media', 'Memoria máx.', 'Ubicación') @('CPU media', 'Memoria máx.')))
@@ -1049,9 +1077,11 @@ function Analizar-Sesion($ses) {
         $jv = ''
         if ($v.Juegos.Count -gt 0) { $jv = ($v.Juegos.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1).Key }
         $cambio = $v.CapFin - $v.CapIni
-        [pscustomobject]@{ Desde = $v.Inicio.ToString('dd/MM HH:mm'); Juego = $jv; 'Cambio de batería' = ((Fmt $cambio 0) + ' mWh'); 'Corriente media' = $(if ($v.NMa -gt 0) { Fmt ($v.SumMa / $v.NMa) 0 ' mA' } else { 'n/d' }); 'CPU+GPU medio' = (Fmt ($v.SumW / [math]::Max(1, $v.NW)) 0 ' W'); 'CPU+GPU máx.' = (Fmt $v.MaxW 0 ' W'); 'GPU máx.' = (Fmt $v.MaxGT 0 ' °C'); 'FPS medio' = $(if ($v.NFps -gt 0) { Fmt ($v.SumFps / $v.NFps) 0 } else { '' }) }
+        [pscustomobject]@{ Desde = $v.Inicio.ToString('dd/MM HH:mm'); Juego = $jv; 'Cambio de batería' = ((Fmt $cambio 0) + ' mWh'); 'Corriente media' = $(if ($v.NMa -gt 0) { Fmt ($v.SumMa / $v.NMa) 0 ' mA' } else { 'n/d' }); 'CPU+GPU medio' = (Fmt ($v.SumW / [math]::Max(1, $v.NW)) 0 ' W'); 'CPU+GPU máx.' = (Fmt $v.MaxW 0 ' W'); 'GPU máx.' = (Fmt (Pos $v.MaxGT) 0 ' °C'); 'FPS medio' = $(if ($v.NFps -gt 0) { Fmt ($v.SumFps / $v.NFps) 0 } else { '' }) }
     })
-    $htmlBat = '<p>Batería según Windows: ' + "$pctIni % → $pctFin %" + ' (' + (Fmt $capIni 0) + ' → ' + (Fmt $capFin 0 ' mWh') + '), capacidad completa ' + (Fmt $fccPrev 0 ' mWh') + '. Cargando: ' + (Dur $segCarga) + '. Con cargador: ' + (Dur $segAc) + '; sin cargador: ' + (Dur $segBat) + '. Perdido estando enchufada: ' + (Fmt $perdidoAc 0 ' mWh') + '; cargado: ' + (Fmt $ganado 0 ' mWh') + '. Voltaje: ' + (Fmt ($voltMin / 1000) 2) + '–' + (Fmt ($voltMax / 1000) 2 ' V') + '.</p>'
+    $htmlBat = ''
+    if ($sinBateria) { $htmlBat = '<p>Este equipo no tiene batería (o no la informa a Windows): aquí solo cuenta el consumo de cada tramo.</p>' }
+    else { $htmlBat = '<p>Batería según Windows: ' + "$pctIni % → $pctFin %" + ' (' + (Fmt $capIni 0) + ' → ' + (Fmt $capFin 0 ' mWh') + '), capacidad completa ' + (Fmt $fccPrev 0 ' mWh') + '. Cargando: ' + (Dur $segCarga) + '. Con cargador: ' + (Dur $segAc) + '; sin cargador: ' + (Dur $segBat) + '. Perdido estando enchufada: ' + (Fmt $perdidoAc 0 ' mWh') + '; cargado: ' + (Fmt $ganado 0 ' mWh') + '. Voltaje: ' + (Fmt ($voltMin / 1000) 2) + '–' + (Fmt ($voltMax / 1000) 2 ' V') + '.</p>' }
     $htmlBat += '<h4>Cada 20 minutos</h4>' + (Html-Tabla $tablaVent @('Desde', 'Juego', 'Cambio de batería', 'Corriente media', 'CPU+GPU medio', 'CPU+GPU máx.', 'GPU máx.', 'FPS medio') @('Cambio de batería', 'Corriente media', 'CPU+GPU medio', 'CPU+GPU máx.', 'GPU máx.', 'FPS medio'))
     if ($hayMsi) {
         $tablaBandas = @(foreach ($nb in $bandas.Keys) {
@@ -1068,7 +1098,7 @@ function Analizar-Sesion($ses) {
     Seccion 'Batería y cargador' $htmlBat
 
     $tablaRaz = @(foreach ($k in $razones.Keys) { [pscustomobject]@{ Motivo = $k; Tiempo = (Dur $razones[$k]); _S = $razones[$k] } }) | Sort-Object _S -Descending
-    $htmlTemp = '<p>GPU: máximo ' + (Fmt $maxGT 1 ' °C') + ', ' + (Dur $segGT86) + ' a 86 °C o más. Zona térmica ACPI: máximo ' + (Fmt $maxAcpi 1 ' °C') + '. CPU: hasta ' + (Fmt $maxMhz 0 ' MHz') + ' y ' + (Fmt $maxCpuW 1 ' W') + '.'
+    $htmlTemp = '<p>GPU: máximo ' + (Fmt (Pos $maxGT) 1 ' °C') + ', ' + (Dur $segGT86) + ' a 86 °C o más. Zona térmica ACPI: máximo ' + (Fmt (Pos $maxAcpi) 1 ' °C') + '. CPU: hasta ' + (Fmt (Pos $maxMhz) 0 ' MHz') + ' y ' + (Fmt (Pos $maxCpuW) 1 ' W') + '.'
     if ($hayMsi) { $htmlTemp += ' Según el controlador del equipo: CPU hasta ' + (Fmt $cpuCMax 0 ' °C') + ' (ventilador hasta ' + (Fmt $cpuFanMax 0 ' %') + '), GPU hasta ' + (Fmt $gpuCMax 0 ' °C') + ' (ventilador hasta ' + (Fmt $gpuFanMax 0 ' %') + ').' }
     $htmlTemp += '</p><h4>Por qué se limitó la GPU</h4>' + (Html-Tabla $tablaRaz @('Motivo', 'Tiempo') @('Tiempo'))
     Seccion 'Temperaturas y limitaciones' $htmlTemp
@@ -1110,39 +1140,25 @@ function Analizar-Sesion($ses) {
         Seccion 'Datos de MSI (todos los valores)' ('<p class="tenue">MSI no documenta estos valores: el significado está deducido comparándolos con los datos de Windows.</p>' + (Html-Tabla $tablaCrudo @('Clase', 'Índice', 'Significado', 'Primero', 'Mínimo', 'Máximo', 'Último', 'Cambios') @('Mínimo', 'Máximo', 'Cambios')))
     }
 
+    # Tiempo con cada juego. Una sesión puede tener varios tramos del mismo juego, y con dos juegos
+    # abiertos a la vez la columna dice "A + B": cuenta para los dos.
+    $porJuego = @{}
+    foreach ($jj in $juegos) {
+        $segJ = ($jj.Hasta - $jj.Desde).TotalSeconds + $intervalo
+        foreach ($nombreJ in ($jj.Juego -split ' \+ ')) { if ($nombreJ) { $porJuego[$nombreJ] = [double]$porJuego[$nombreJ] + $segJ } }
+    }
+    $tiempoJuegos = @($porJuego.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { [pscustomobject]@{ Nombre = $_.Key; Seg = [double]$_.Value } })
+    # Salud de la batería: la del chip (equipos MSI con administrador) es más fiable que la de Windows
+    $salud = $saludChip; $saludFuente = 'chip'
+    if ([double]::IsNaN($salud)) { $salud = $saludWin; $saludFuente = 'windows' }
+
     return [pscustomobject]@{
         Nombre = $ses.Nombre; Inicio = $t0; Fin = $tUlt; Duracion = $durSeg; Cierre = $cierre; NivelCierre = $nivelCierre; Abrupto = $abrupto
         Hallazgos = $hallazgos; Kpis = $kpis; Resumen = $sbR.ToString(); Detalle = $detalle.ToString()
-        PctIni = $pctIni; PctFin = $pctFin; Juegos = @($juegos | ForEach-Object { $_.Juego } | Select-Object -Unique)
+        PctIni = $pctIni; PctFin = $pctFin; Juegos = $tiempoJuegos; SinBateria = $sinBateria; Salud = $salud; SaludFuente = $saludFuente
     }
 }
-
-# ------------------------------------------------------------------ sesiones a analizar
-
-if (-not (Test-Path -LiteralPath $Registros)) { Write-Host "No hay registros en $Registros. Abre primero el monitor."; exit 1 }
-$activa = ''
-$rutaActiva = Join-Path $Registros 'sesion_activa.txt'
-if (Test-Path -LiteralPath $rutaActiva) { $activa = ([IO.File]::ReadAllText($rutaActiva)).Trim() }
-$monitorAbierto = @(Get-Process -Name MonitorBateria -ErrorAction SilentlyContinue).Count -gt 0
-$todasSes = @(Get-ChildItem -LiteralPath $Registros -Directory | Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$' } | Sort-Object Name | ForEach-Object {
-    $sis = Join-Path $_.FullName 'sistema.csv'
-    $fin = $_.LastWriteTime
-    if (Test-Path -LiteralPath $sis) { $fin = (Get-Item -LiteralPath $sis).LastWriteTime }
-    [pscustomobject]@{ Nombre = $_.Name; Ruta = $_.FullName; Inicio = [datetime]::ParseExact($_.Name, 'yyyy-MM-dd_HH-mm-ss', $inv); Fin = $fin; EnCurso = ($_.Name -eq $activa -and $monitorAbierto) }
-})
-if ($Sesion) { $elegidas = @($todasSes | Where-Object { $_.Nombre -eq $Sesion }) ; $periodo = 'sesión ' + $Sesion }
-elseif ($Todas) { $elegidas = $todasSes; $periodo = 'todas las sesiones' }
-else { $limite = (Get-Date).AddHours(-$Horas); $elegidas = @($todasSes | Where-Object { $_.Fin -ge $limite }); $periodo = 'últimas ' + $Horas + ' horas' }
-
-Write-Host ("Sesiones encontradas: {0}; a analizar ({1}): {2}" -f $todasSes.Count, $periodo, $elegidas.Count)
-$resultados = New-Object System.Collections.Generic.List[object]
-foreach ($s in $elegidas) {
-    Write-Host ("Analizando {0}..." -f $s.Nombre)
-    try { $resultados.Add((Analizar-Sesion $s)) }
-    catch { Write-Host ("  No se pudo analizar: {0}" -f $_.Exception.Message) -ForegroundColor Yellow }
-}
-
-# ------------------------------------------------------------------ informe HTML
+# ------------------------------------------------------------------ páginas HTML
 
 $css = @'
 :root { color-scheme: light dark; --fondo:#f6f6f3; --tarjeta:#ffffff; --texto:#1d2025; --tenue:#62666d; --linea:#e2e2dc;
@@ -1152,6 +1168,7 @@ $css = @'
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--fondo); color: var(--texto); font: 15px/1.5 "Segoe UI", system-ui, sans-serif; }
 main { max-width: 1180px; margin: 0 auto; padding: 24px 16px 48px; }
+a { color: var(--in); }
 h1 { font-size: 26px; margin: 0 0 4px; } h2 { font-size: 20px; margin: 0 0 4px; } h3 { font-size: 16px; margin: 20px 0 8px; } h4 { font-size: 15px; margin: 18px 0 6px; }
 .tenue { color: var(--tenue); }
 .tarjeta { background: var(--tarjeta); border: 1px solid var(--linea); border-radius: 12px; padding: 18px 20px; margin: 18px 0; }
@@ -1165,7 +1182,7 @@ ul.hallazgos li { padding: 8px 12px; border-radius: 8px; margin: 6px 0; }
 li.grave { background: var(--gr-f); } li.atencion { background: var(--at-f); } li.info { background: var(--in-f); } li.ok { background: var(--ok-f); }
 .chip { display: inline-block; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .03em; margin-right: 8px; min-width: 64px; }
 li.grave .chip { color: var(--gr); } li.atencion .chip { color: var(--at); } li.info .chip { color: var(--in); } li.ok .chip { color: var(--ok); }
-.estado { font-weight: 600; padding: 3px 10px; border-radius: 999px; font-size: 13px; }
+.estado { font-weight: 600; padding: 3px 10px; border-radius: 999px; font-size: 13px; white-space: nowrap; }
 .estado.ok { background: var(--ok-f); color: var(--ok); } .estado.atencion { background: var(--at-f); color: var(--at); } .estado.grave { background: var(--gr-f); color: var(--gr); } .estado.info { background: var(--in-f); color: var(--in); }
 .dos { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 0 24px; }
 .desliza { overflow-x: auto; }
@@ -1175,40 +1192,321 @@ th { color: var(--tenue); font-weight: 600; white-space: nowrap; } td.n { text-a
 details { border-top: 1px solid var(--linea); } details:first-of-type { border-top: none; }
 summary { cursor: pointer; font-weight: 600; padding: 10px 0; }
 .cuerpo { padding-bottom: 12px; }
-@media (max-width: 560px) { .dos { grid-template-columns: 1fr; } .kpis { grid-template-columns: repeat(2, 1fr); } }
+.boton { display: inline-block; padding: 7px 14px; border-radius: 8px; background: var(--in-f); color: var(--in); font-weight: 600; text-decoration: none; }
+.boton:hover { text-decoration: underline; }
+
+/* Filtros: botones de radio escondidos y sus etiquetas como botones. Sin JavaScript. */
+input.f { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; pointer-events: none; }
+.filtros { display: grid; gap: 10px; }
+.grupo { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.grupo > span { color: var(--tenue); font-size: 13px; min-width: 64px; }
+.filtros label { cursor: pointer; border: 1px solid var(--linea); background: var(--tarjeta); border-radius: 999px; padding: 5px 12px; font-size: 14px; user-select: none; }
+.filtros label:hover { border-color: var(--tenue); }
+.filtros label b { font-weight: 600; color: var(--tenue); margin-left: 4px; }
+
+/* Una tarjeta por sesión; las ocultas por el filtro no cuentan en «Mostrando N» */
+.lista { display: flex; flex-direction: column; gap: 10px; counter-reset: visibles; }
+.lista > .ses { background: var(--tarjeta); border: 1px solid var(--linea); border-radius: 12px; counter-increment: visibles; }
+.lista > .ses > summary { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; padding: 12px 16px; font-weight: 400; }
+.lista > .ses > summary::-webkit-details-marker { display: none; }
+.lista > .ses > summary::before { content: '\25B8'; color: var(--tenue); }
+.lista > .ses[open] > summary::before { content: '\25BE'; }
+.ses .fecha { font-weight: 600; flex: 1 1 280px; }
+.ses .dato { color: var(--tenue); font-size: 14px; }
+.lista > .ses > .cuerpo { padding: 4px 16px 16px; border-top: 1px solid var(--linea); }
+.cuenta { order: -1; margin: 0; color: var(--tenue); font-size: 14px; }
+.vacio { display: none; margin: 0; padding: 18px 20px; border: 1px dashed var(--linea); border-radius: 12px; color: var(--tenue); }
+@media (max-width: 560px) { .dos { grid-template-columns: 1fr; } .kpis { grid-template-columns: repeat(2, 1fr); } .ses .fecha { flex-basis: 100%; } }
 '@
 
-$html = New-Object System.Text.StringBuilder
-[void]$html.Append('<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Informe del monitor de batería</title><style>' + $css + '</style></head><body><main>')
-[void]$html.Append('<h1>Informe del monitor de batería</h1><p class="tenue">Generado el ' + (Hx (Get-Date).ToString('dddd dd/MM/yyyy HH:mm', $es)) + ' · ' + (Hx $periodo) + ' · ' + $resultados.Count + ' sesiones · ' + (Hx $Registros) + '</p>')
-
-if ($resultados.Count -eq 0) {
-    [void]$html.Append('<div class="tarjeta"><p>No hay sesiones en este periodo. Abre el monitor para grabar, o genera el informe con <code>-Todas</code> o <code>-Horas 72</code>.</p></div>')
+function Cabecera-Html([string]$titulo, [string]$estiloExtra) {
+    return '<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>' +
+        (Hx $titulo) + '</title><style>' + $css + $estiloExtra + '</style></head><body>'
 }
-else {
-    # Resumen del periodo
-    $totalSeg = ($resultados | Measure-Object Duracion -Sum).Sum
-    $bruscos = @($resultados | Where-Object Abrupto).Count
-    $graves = @($resultados | ForEach-Object { $_.Hallazgos } | Where-Object { $_.Nivel -eq 'grave' }).Count
-    $atenciones = @($resultados | ForEach-Object { $_.Hallazgos } | Where-Object { $_.Nivel -eq 'atencion' }).Count
-    [void]$html.Append('<div class="tarjeta"><h2>Resumen del periodo</h2><div class="kpis">')
-    [void]$html.Append('<div class="kpi"><div class="e">Sesiones</div><div class="v">' + $resultados.Count + '</div><div class="nota">' + (Hx (Dur $totalSeg)) + ' grabadas</div></div>')
-    [void]$html.Append('<div class="kpi ' + $(if ($bruscos -gt 0) { 'grave' } else { 'ok' }) + '"><div class="e">Apagados bruscos</div><div class="v">' + $bruscos + '</div><div class="nota">con el monitor abierto</div></div>')
-    [void]$html.Append('<div class="kpi ' + $(if ($graves -gt 0) { 'grave' } else { 'ok' }) + '"><div class="e">Hallazgos graves</div><div class="v">' + $graves + '</div><div class="nota">' + $atenciones + ' para revisar</div></div>')
-    [void]$html.Append('</div><h3>Sesiones</h3>')
-    $filasSes = @(foreach ($res in $resultados) { [pscustomobject]@{ Sesión = $res.Inicio.ToString('dd/MM HH:mm') + ' → ' + $res.Fin.ToString('dd/MM HH:mm'); Duración = (Dur $res.Duracion); Batería = "$($res.PctIni) % → $($res.PctFin) %"; Juegos = ($res.Juegos -join ', '); Final = $res.Cierre } })
-    [void]$html.Append((Html-Tabla $filasSes @('Sesión', 'Duración', 'Batería', 'Juegos', 'Final')) + '</div>')
 
-    foreach ($res in ($resultados | Sort-Object Inicio -Descending)) {
-        [void]$html.Append('<div class="tarjeta"><div class="cabecera"><h2>Sesión del ' + (Hx $res.Inicio.ToString('dd/MM HH:mm')) + ' al ' + (Hx $res.Fin.ToString('dd/MM HH:mm')) + ' · ' + (Hx (Dur $res.Duracion)) + '</h2><span class="estado ' + $res.NivelCierre + '">' + (Hx $res.Cierre) + '</span></div>')
-        [void]$html.Append('<p class="tenue">Carpeta: ' + (Hx $res.Nombre) + '</p>' + $res.Resumen + '<h3>Detalle</h3>' + $res.Detalle + '</div>')
+function Mayuscula([string]$s) { if ($s.Length -gt 0) { return $s.Substring(0, 1).ToUpper($es) + $s.Substring(1) } return $s }
+
+# "Lunes 18 de noviembre, 20:13 a 23:45" (o "... al martes 19 de noviembre, 01:05")
+function Rango([datetime]$a, [datetime]$b) {
+    $f = 'dddd d ''de'' MMMM, HH:mm'
+    $t = Mayuscula $a.ToString($f, $es)
+    if ($b.Date -eq $a.Date) { return $t + ' a ' + $b.ToString('HH:mm', $inv) }
+    return $t + ' al ' + $b.ToString($f, $es)
+}
+
+function Fecha([string]$s) { return [datetime]::ParseExact($s, 'yyyy-MM-ddTHH:mm:ss', $inv) }
+
+# Página con todo el detalle de una sesión: informes\sesiones\<sesión>.html
+function Pagina-Sesion($a) {
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append((Cabecera-Html ('Sesión del ' + $a.Inicio.ToString('dd/MM/yyyy HH:mm', $inv)) ''))
+    [void]$sb.Append('<main><p><a href="../informe.html">&larr; Todas las sesiones</a></p>')
+    [void]$sb.Append('<div class="tarjeta"><div class="cabecera"><h1>' + (Hx (Rango $a.Inicio $a.Fin)) + '</h1><span class="estado ' + $a.NivelCierre + '">' + (Hx $a.Cierre) + '</span></div>')
+    [void]$sb.Append('<p class="tenue">' + (Hx (Dur $a.Duracion)) + ' grabadas · carpeta ' + (Hx $a.Nombre) + '</p>' + $a.Resumen)
+    if ($a.Detalle) { [void]$sb.Append('<h3>Detalle</h3><p class="tenue">Haz clic en cada apartado para desplegarlo.</p>' + $a.Detalle) }
+    [void]$sb.Append('</div><p class="tenue">Analizada el ' + (Hx (Get-Date).ToString('dd/MM/yyyy HH:mm', $inv)) + ' por analizar.ps1.</p></main></body></html>')
+    return $sb.ToString()
+}
+
+# ------------------------------------------------------------------ análisis guardado de cada sesión
+
+# Cambia si cambia cualquier archivo de la sesión o si deja de estar en curso: entonces se vuelve a analizar
+function Firma-Sesion($s) {
+    $partes = @(Get-ChildItem -LiteralPath $s.Ruta -File | Sort-Object Name | ForEach-Object { $_.Name + ':' + $_.Length + ':' + $_.LastWriteTimeUtc.Ticks })
+    return ($partes -join '|') + '|en curso:' + $s.EnCurso
+}
+
+function Num-Json($v) {
+    if ($v -eq $null) { return $null }
+    $d = [double]$v
+    if ([double]::IsNaN($d) -or [double]::IsInfinity($d)) { return $null }
+    return $d
+}
+
+# Lo que la página principal necesita de cada sesión; es lo que se guarda en sesiones\<sesión>.json
+function Para-Indice($a, $s, [string]$firma) {
+    return [pscustomobject]@{
+        Version = $VersionAnalisis; Firma = $firma; Nombre = $s.Nombre; EnCurso = [bool]$s.EnCurso
+        Inicio = ([datetime]$a.Inicio).ToString('yyyy-MM-ddTHH:mm:ss', $inv); Fin = ([datetime]$a.Fin).ToString('yyyy-MM-ddTHH:mm:ss', $inv)
+        Duracion = [double]$a.Duracion; Cierre = [string]$a.Cierre; NivelCierre = [string]$a.NivelCierre; Abrupto = [bool]$a.Abrupto
+        PctIni = [int]$a.PctIni; PctFin = [int]$a.PctFin; SinBateria = [bool]$a.SinBateria; Salud = (Num-Json $a.Salud); SaludFuente = [string]$a.SaludFuente
+        Juegos = @(@($a.Juegos) | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Nombre = [string]$_.Nombre; Seg = [double]$_.Seg } })
+        Hallazgos = @(@($a.Hallazgos) | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Nivel = [string]$_.Nivel; Texto = [string]$_.Texto } })
+        Resumen = [string]$a.Resumen; Error = ''
     }
 }
-[void]$html.Append('<p class="tenue">Informe generado en ' + (Fmt $cronometro.Elapsed.TotalSeconds 1 ' s') + ' por analizar.ps1. Para otro periodo: analizar.ps1 -Horas 72, -Todas o -Sesion AAAA-MM-DD_HH-MM-SS.</p></main></body></html>')
 
-$dirInformes = Join-Path (Split-Path $Registros -Parent) 'informes'
-[void](New-Item -ItemType Directory -Force -Path $dirInformes)
-$salida = Join-Path $dirInformes ('informe_' + (Get-Date).ToString('yyyy-MM-dd_HH-mm', $inv) + '.html')
-[IO.File]::WriteAllText($salida, $html.ToString(), (New-Object Text.UTF8Encoding $true))
-Write-Host ("Informe guardado en: {0} ({1:N1} s)" -f $salida, $cronometro.Elapsed.TotalSeconds)
-if (-not $NoAbrir) { Start-Process $salida }
+# ------------------------------------------------------------------ informe
+
+try {
+    # Windows PowerShell 5.1 convierte mal a JSON las listas (como {"value":[...],"Count":n}) si no se quita esto
+    Remove-TypeData System.Array -ErrorAction SilentlyContinue
+    if (-not (Test-Path -LiteralPath $Registros)) {
+        throw ('Todavía no hay nada grabado en ' + $Registros + '. Abre el monitor (MonitorBateria.exe), déjalo grabando un rato y vuelve a pedir el informe.')
+    }
+    $dirInformes = Join-Path (Split-Path $Registros -Parent) 'informes'
+    $dirSesiones = Join-Path $dirInformes 'sesiones'
+    [void](New-Item -ItemType Directory -Force -Path $dirSesiones)
+
+    $activa = ''
+    $rutaActiva = Join-Path $Registros 'sesion_activa.txt'
+    if (Test-Path -LiteralPath $rutaActiva) { $activa = ([IO.File]::ReadAllText($rutaActiva)).Trim() }
+    $monitorAbierto = @(Get-Process -Name MonitorBateria -ErrorAction SilentlyContinue).Count -gt 0
+    $todasSes = @(Get-ChildItem -LiteralPath $Registros -Directory | Where-Object { $_.Name -match '^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$' } | Sort-Object Name | ForEach-Object {
+        $sis = Join-Path $_.FullName 'sistema.csv'
+        $fin = $_.LastWriteTime
+        if (Test-Path -LiteralPath $sis) { $fin = (Get-Item -LiteralPath $sis).LastWriteTime }
+        [pscustomobject]@{ Nombre = $_.Name; Ruta = $_.FullName; Inicio = [datetime]::ParseExact($_.Name, 'yyyy-MM-dd_HH-mm-ss', $inv); Fin = $fin; EnCurso = ($_.Name -eq $activa -and $monitorAbierto) }
+    })
+
+    Write-Host ''
+    Write-Host ('  Sesiones grabadas: {0}' -f $todasSes.Count)
+    Write-Host '  Las ya analizadas otras veces van rápido; las nuevas tardan unos segundos cada una.'
+    Write-Host ''
+    $utf8 = New-Object Text.UTF8Encoding $true
+    $resultados = New-Object System.Collections.Generic.List[object]
+    $i = 0
+    foreach ($s in $todasSes) {
+        $i++
+        $rutaJson = Join-Path $dirSesiones ($s.Nombre + '.json')
+        $rutaHtml = Join-Path $dirSesiones ($s.Nombre + '.html')
+        $res = $null
+        try {
+            $firma = Firma-Sesion $s
+            if (-not $Rehacer -and (Test-Path -LiteralPath $rutaJson) -and (Test-Path -LiteralPath $rutaHtml)) {
+                try {
+                    $guardado = ConvertFrom-Json ([IO.File]::ReadAllText($rutaJson, [Text.Encoding]::UTF8))
+                    if ($guardado.Version -eq $VersionAnalisis -and $guardado.Firma -eq $firma) { $res = $guardado }
+                }
+                catch { }   # guardado dañado: se vuelve a analizar
+            }
+            if ($res -ne $null) { Write-Host ('  [{0}/{1}] {2}: ya analizada' -f $i, $todasSes.Count, $s.Nombre) -ForegroundColor DarkGray }
+            else {
+                Write-Host ('  [{0}/{1}] {2}: analizando...' -f $i, $todasSes.Count, $s.Nombre)
+                $a = Analizar-Sesion $s
+                [IO.File]::WriteAllText($rutaHtml, (Pagina-Sesion $a), $utf8)
+                $json = (Para-Indice $a $s $firma) | ConvertTo-Json -Depth 5 -Compress
+                [IO.File]::WriteAllText($rutaJson, $json, $utf8)
+                $res = ConvertFrom-Json $json   # igual que si viniera de lo guardado
+            }
+        }
+        catch {
+            Write-Host ('      No se pudo analizar: {0}' -f $_.Exception.Message) -ForegroundColor Yellow
+            $res = [pscustomobject]@{
+                Nombre = $s.Nombre; EnCurso = [bool]$s.EnCurso; Inicio = $s.Inicio.ToString('yyyy-MM-ddTHH:mm:ss', $inv); Fin = $s.Inicio.ToString('yyyy-MM-ddTHH:mm:ss', $inv)
+                Duracion = 0; Cierre = ''; NivelCierre = 'grave'; Abrupto = $false; PctIni = -1; PctFin = -1; SinBateria = $false; Salud = $null
+                Juegos = @(); Hallazgos = @(); Resumen = ''; Error = $_.Exception.Message
+            }
+        }
+        $resultados.Add($res)
+    }
+
+    # Lo guardado de sesiones que ya no existen (carpetas borradas) sobra
+    $nombres = @{}
+    foreach ($s in $todasSes) { $nombres[$s.Nombre] = 1 }
+    foreach ($f in @(Get-ChildItem -LiteralPath $dirSesiones -File)) {
+        if (-not $nombres.ContainsKey([IO.Path]::GetFileNameWithoutExtension($f.Name))) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
+    }
+
+    # ---------------------------------------------------------- datos de cada tarjeta y de los filtros
+    $ahora = Get-Date
+    $orden = @{ grave = 0; atencion = 1; info = 2; ok = 3 }
+    $sesiones = @($resultados | Sort-Object { Fecha $_.Inicio } -Descending)
+    $tiempoJuego = @{}
+    foreach ($r in $sesiones) { foreach ($j in @($r.Juegos)) { if ($j -and $j.Nombre) { $tiempoJuego[$j.Nombre] = [double]$tiempoJuego[$j.Nombre] + [double]$j.Seg } } }
+    $listaJuegos = @($tiempoJuego.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { $_.Key })
+    $claseJuego = @{}
+    for ($k = 0; $k -lt $listaJuegos.Count; $k++) { $claseJuego[$listaJuegos[$k]] = 'm-j' + $k }
+
+    $meses = [ordered]@{}
+    foreach ($r in $sesiones) {
+        $ini = Fecha $r.Inicio; $fin = Fecha $r.Fin
+        $peor = 'ok'
+        foreach ($h in @($r.Hallazgos)) { if ($h -and $orden[[string]$h.Nivel] -lt $orden[$peor]) { $peor = [string]$h.Nivel } }
+        if ($r.Error) { $peor = 'grave' }
+        $clases = New-Object System.Collections.Generic.List[string]
+        if ($fin -ge $ahora.AddHours(-24)) { $clases.Add('p-24h') }
+        if ($fin -ge $ahora.AddDays(-7)) { $clases.Add('p-7d') }
+        if ($fin -ge $ahora.AddDays(-30)) { $clases.Add('p-30d') }
+        $mes = 'p-' + $ini.ToString('yyyyMM', $inv)
+        $clases.Add($mes)
+        if (-not $meses.Contains($mes)) { $meses[$mes] = Mayuscula $ini.ToString('MMMM yyyy', $es) }
+        if ($peor -eq 'grave' -or $peor -eq 'atencion') { $clases.Add('m-revisar') } else { $clases.Add('m-bien') }
+        if ($r.Abrupto) { $clases.Add('m-brusco') }
+        $juegosSes = @(@($r.Juegos) | Where-Object { $_ -and $_.Nombre })
+        if ($juegosSes.Count -gt 0) { $clases.Add('m-juego') }
+        foreach ($j in $juegosSes) { $clases.Add($claseJuego[$j.Nombre]) }
+        $r | Add-Member -NotePropertyName Clases -NotePropertyValue $clases.ToArray() -Force
+        $r | Add-Member -NotePropertyName Peor -NotePropertyValue $peor -Force
+    }
+
+    # Filtros: id, texto y la clase que deben tener las sesiones ('' = todas)
+    $filtrosP = New-Object System.Collections.Generic.List[object]
+    $filtrosP.Add(@{ Id = 'p-todo'; Texto = 'Todo'; Clase = '' })
+    $filtrosP.Add(@{ Id = 'p-24h'; Texto = 'Últimas 24 horas'; Clase = 'p-24h' })
+    $filtrosP.Add(@{ Id = 'p-7d'; Texto = 'Últimos 7 días'; Clase = 'p-7d' })
+    $filtrosP.Add(@{ Id = 'p-30d'; Texto = 'Últimos 30 días'; Clase = 'p-30d' })
+    if ($meses.Count -gt 1) { foreach ($m in $meses.Keys) { $filtrosP.Add(@{ Id = $m; Texto = $meses[$m]; Clase = $m }) } }
+    $filtrosM = New-Object System.Collections.Generic.List[object]
+    $filtrosM.Add(@{ Id = 'm-todas'; Texto = 'Todas'; Clase = '' })
+    $filtrosM.Add(@{ Id = 'm-revisar'; Texto = 'Para revisar'; Clase = 'm-revisar' })
+    $filtrosM.Add(@{ Id = 'm-brusco'; Texto = 'Con apagado brusco'; Clase = 'm-brusco' })
+    $filtrosM.Add(@{ Id = 'm-bien'; Texto = 'Todo bien'; Clase = 'm-bien' })
+    $filtrosM.Add(@{ Id = 'm-juego'; Texto = 'Jugando'; Clase = 'm-juego' })
+    foreach ($jn in $listaJuegos) { $filtrosM.Add(@{ Id = $claseJuego[$jn]; Texto = $jn; Clase = $claseJuego[$jn] }) }
+    function Cuenta([string]$clase1, [string]$clase2) {
+        return @($sesiones | Where-Object { ($clase1 -eq '' -or $_.Clases -contains $clase1) -and ($clase2 -eq '' -or $_.Clases -contains $clase2) }).Count
+    }
+    # Un filtro sin sesiones no se muestra (siempre queda «Todo» / «Todas»), ni un periodo que ya las tiene todas
+    $filtrosP = @($filtrosP | Where-Object { $_.Clase -eq '' -or ((Cuenta $_.Clase '') -gt 0 -and (Cuenta $_.Clase '') -lt $sesiones.Count) })
+    $filtrosM = @($filtrosM | Where-Object { $_.Clase -eq '' -or (Cuenta $_.Clase '') -gt 0 })
+
+    # CSS de los filtros: cada botón marcado esconde las tarjetas que no tienen su clase
+    $reglas = New-Object System.Text.StringBuilder
+    foreach ($f in @($filtrosP) + @($filtrosM)) {
+        $id = 'f-' + $f.Id
+        [void]$reglas.Append('#' + $id + ':checked ~ .filtros label[for=' + $id + ']{background:var(--in-f);border-color:var(--in);color:var(--in);font-weight:600}')
+        [void]$reglas.Append('#' + $id + ':focus-visible ~ .filtros label[for=' + $id + ']{outline:2px solid var(--in);outline-offset:2px}')
+        if ($f.Clase) { [void]$reglas.Append('#' + $id + ':checked ~ .lista .ses:not(.' + $f.Clase + '){display:none}') }
+    }
+    # Combinaciones sin ninguna sesión: se muestra el aviso
+    foreach ($p in $filtrosP) {
+        foreach ($m in $filtrosM) {
+            if ((Cuenta $p.Clase $m.Clase) -eq 0) { [void]$reglas.Append('#f-' + $p.Id + ':checked ~ #f-' + $m.Id + ':checked ~ .lista .vacio{display:block}') }
+        }
+    }
+    [void]$reglas.Append('.cuenta::after{content:"Mostrando " counter(visibles) " de ' + $sesiones.Count + ' sesiones";}')
+
+    # ---------------------------------------------------------- página principal
+    $html = New-Object System.Text.StringBuilder
+    [void]$html.Append((Cabecera-Html 'Informe del monitor de batería' $reglas.ToString()))
+    [void]$html.Append('<main><h1>Informe del monitor de batería</h1><p class="tenue">Generado el ' + (Hx $ahora.ToString('dddd d ''de'' MMMM ''de'' yyyy, HH:mm', $es)) +
+        ' · ' + $sesiones.Count + ' sesiones grabadas. Funciona sin internet: todo se queda en este equipo.</p>')
+
+    if ($sesiones.Count -eq 0) {
+        [void]$html.Append('<div class="tarjeta"><p>Todavía no hay sesiones grabadas. Abre el monitor (MonitorBateria.exe), déjalo grabando mientras usas el equipo y vuelve a pedir el informe.</p></div>')
+    }
+    else {
+        $validas = @($sesiones | Where-Object { -not $_.Error })
+        $totalSeg = [double](($validas | Measure-Object Duracion -Sum).Sum)
+        $bruscos = @($sesiones | Where-Object { $_.Abrupto }).Count
+        $revisar = @($sesiones | Where-Object { $_.Clases -contains 'm-revisar' }).Count
+        # La salud más reciente según el chip de la batería; si no hay, la más reciente según Windows
+        $conSalud = @($validas | Where-Object { $_.Salud -ne $null -and $_.SaludFuente -eq 'chip' } | Select-Object -First 1)
+        if ($conSalud.Count -eq 0) { $conSalud = @($validas | Where-Object { $_.Salud -ne $null } | Select-Object -First 1) }
+        $ultima = $sesiones[0]
+        [void]$html.Append('<div class="tarjeta"><h2>Resumen de todas las sesiones</h2><div class="kpis">')
+        function Kpi-Html([string]$e, [string]$v, [string]$nota, [string]$nivel) {
+            return '<div class="kpi ' + $nivel + '"><div class="e">' + (Hx $e) + '</div><div class="v">' + (Hx $v) + '</div><div class="nota">' + (Hx $nota) + '</div></div>'
+        }
+        [void]$html.Append((Kpi-Html 'Sesiones' ([string]$sesiones.Count) ((Dur $totalSeg) + ' grabadas en total') ''))
+        [void]$html.Append((Kpi-Html 'Apagados bruscos' ([string]$bruscos) 'con el monitor abierto' $(if ($bruscos -gt 0) { 'grave' } else { 'ok' })))
+        [void]$html.Append((Kpi-Html 'Para revisar' ([string]$revisar) ('de ' + $sesiones.Count + ' sesiones tienen avisos') $(if ($revisar -gt 0) { 'atencion' } else { 'ok' })))
+        if ($listaJuegos.Count -gt 0) {
+            [void]$html.Append((Kpi-Html 'Juego más usado' $listaJuegos[0] ((Dur $tiempoJuego[$listaJuegos[0]]) + ' en total' + $(if ($listaJuegos.Count -gt 1) { ' · ' + $listaJuegos.Count + ' juegos' } else { '' })) ''))
+        }
+        if ($conSalud.Count -gt 0) {
+            $sv = [double]$conSalud[0].Salud
+            $notaSalud = 'capacidad que le queda, según ' + $(if ($conSalud[0].SaludFuente -eq 'chip') { 'el chip de la batería' } else { 'Windows' }) + ' el ' + (Fecha $conSalud[0].Inicio).ToString('dd/MM', $inv)
+            [void]$html.Append((Kpi-Html 'Salud de la batería' (Fmt $sv 0 ' %') $notaSalud $(if ($sv -lt 40) { 'grave' } elseif ($sv -lt 60) { 'atencion' } else { '' })))
+        }
+        [void]$html.Append((Kpi-Html 'Última sesión' ((Fecha $ultima.Inicio).ToString('dd/MM HH:mm', $inv)) $(if ($ultima.EnCurso) { 'grabando ahora' } else { Dur $ultima.Duracion }) ''))
+        [void]$html.Append('</div></div>')
+
+        # Filtros + tarjetas: los botones de radio van justo antes, como hermanos, para que el CSS pueda usarlos
+        [void]$html.Append('<div class="filtrado">')
+        foreach ($p in $filtrosP) { [void]$html.Append('<input class="f" type="radio" name="periodo" id="f-' + $p.Id + '"' + $(if ($p.Clase -eq '') { ' checked' } else { '' }) + '>') }
+        foreach ($m in $filtrosM) { [void]$html.Append('<input class="f" type="radio" name="mostrar" id="f-' + $m.Id + '"' + $(if ($m.Clase -eq '') { ' checked' } else { '' }) + '>') }
+        [void]$html.Append('<div class="filtros tarjeta"><div class="grupo"><span>Cuándo</span>')
+        foreach ($p in $filtrosP) { [void]$html.Append('<label for="f-' + $p.Id + '">' + (Hx $p.Texto) + '<b>' + (Cuenta $p.Clase '') + '</b></label>') }
+        [void]$html.Append('</div><div class="grupo"><span>Mostrar</span>')
+        foreach ($m in $filtrosM) { [void]$html.Append('<label for="f-' + $m.Id + '">' + (Hx $m.Texto) + '<b>' + (Cuenta $m.Clase '') + '</b></label>') }
+        [void]$html.Append('</div><p class="tenue" style="margin:0;font-size:13px">Haz clic en un filtro para ver solo esas sesiones, y en una sesión para ver su resumen.</p></div>')
+
+        [void]$html.Append('<div class="lista">')
+        $primera = $true
+        foreach ($r in $sesiones) {
+            $ini = Fecha $r.Inicio; $fin = Fecha $r.Fin
+            [void]$html.Append('<details class="ses ' + ($r.Clases -join ' ') + '" id="s-' + $r.Nombre + '"' + $(if ($primera) { ' open' } else { '' }) + '><summary>')
+            $primera = $false
+            [void]$html.Append('<span class="fecha">' + (Hx (Rango $ini $fin)) + '</span>')
+            if ($r.Error) {
+                [void]$html.Append('<span class="estado grave">No se pudo analizar</span></summary><div class="cuerpo"><p>' + (Hx $r.Error) + '</p><p class="tenue">Carpeta: ' + (Hx $r.Nombre) + '</p></div></details>')
+                continue
+            }
+            [void]$html.Append('<span class="dato">' + (Hx $(if ($r.EnCurso) { 'en curso · ' + (Dur $r.Duracion) } else { Dur $r.Duracion })) + '</span>')
+            if (-not $r.SinBateria -and $r.PctIni -ge 0) { [void]$html.Append('<span class="dato">Batería ' + $r.PctIni + ' % → ' + $r.PctFin + ' %</span>') }
+            $juegosSes = @(@($r.Juegos) | Where-Object { $_ -and $_.Nombre } | ForEach-Object { $_.Nombre })
+            if ($juegosSes.Count -gt 0) { [void]$html.Append('<span class="dato">' + (Hx ($juegosSes -join ', ')) + '</span>') }
+            $avisos = @(@($r.Hallazgos) | Where-Object { $_ -and ($_.Nivel -eq 'grave' -or $_.Nivel -eq 'atencion') }).Count
+            if ($r.Abrupto) { $pill = 'grave'; $txt = 'Apagado brusco' }
+            elseif ($r.EnCurso) { $pill = 'info'; $txt = 'Grabando ahora' }
+            elseif ($r.Peor -eq 'grave') { $pill = 'grave'; $txt = 'Problema grave' }
+            elseif ($r.Peor -eq 'atencion') { $pill = 'atencion'; $txt = $(if ($avisos -eq 1) { '1 aviso' } else { [string]$avisos + ' avisos' }) }
+            else { $pill = 'ok'; $txt = 'Todo bien' }
+            [void]$html.Append('<span class="estado ' + $pill + '">' + (Hx $txt) + '</span></summary><div class="cuerpo">')
+            [void]$html.Append('<p class="tenue">' + (Hx $r.Cierre) + '.</p>' + $r.Resumen)
+            [void]$html.Append('<p><a class="boton" href="sesiones/' + $r.Nombre + '.html">Ver todo el detalle de esta sesión &rarr;</a></p></div></details>')
+        }
+        [void]$html.Append('<p class="vacio">Ninguna sesión cumple los dos filtros a la vez. Elige «Todo» o «Todas» en alguno de ellos.</p>')
+        [void]$html.Append('<p class="cuenta"></p></div></div>')
+    }
+    [void]$html.Append('<p class="tenue">Informe generado en ' + (Fmt $cronometro.Elapsed.TotalSeconds 1 ' s') + '. Registros en ' + (Hx $Registros) + '.</p></main></body></html>')
+
+    $salida = Join-Path $dirInformes 'informe.html'
+    [IO.File]::WriteAllText($salida, $html.ToString(), $utf8)
+    Write-Host ''
+    Write-Host ('  Informe listo: {0} ({1:N1} s)' -f $salida, $cronometro.Elapsed.TotalSeconds) -ForegroundColor Green
+    if (-not $NoAbrir) {
+        # Con explorer.exe se abre en el navegador normal aunque el monitor esté como administrador
+        try { Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList ('"' + $salida + '"') }
+        catch { Start-Process $salida }
+        Start-Sleep -Seconds 2
+    }
+}
+catch {
+    Write-Host ''
+    Write-Host ('  No se pudo generar el informe: ' + $_.Exception.Message) -ForegroundColor Red
+    if (-not $NoAbrir) { [void](Read-Host '  Pulsa Enter para cerrar') }
+    exit 1
+}

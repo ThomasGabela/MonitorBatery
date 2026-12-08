@@ -1,99 +1,127 @@
-MONITOR DE BATERÍA Y ENERGÍA
+﻿MONITOR DE BATERÍA Y ENERGÍA
 ============================
 
-Graba cada segundo el estado de la batería, el consumo y la temperatura de la CPU y la GPU,
-los FPS de los juegos, los procesos y los eventos de energía de Windows. Cada fila se escribe
-en el disco al momento, así que si el portátil se apaga de golpe los datos quedan guardados
-hasta el último segundo.
+Graba cada segundo el estado de la batería, el consumo y la temperatura del procesador y de la
+tarjeta gráfica, los FPS de los juegos, los programas abiertos y los avisos de energía de Windows.
+Sirve para saber por qué se apaga o se calienta el portátil, si el cargador no da abasto, cuánto
+gasta cada juego o qué programas se abren solos.
 
-CÓMO USARLO
-- Abrir: doble clic en MonitorBateria.exe. No arranca solo con Windows.
-- Con todos los datos: clic derecho > "Ejecutar como administrador", o el botón
-  "Reiniciar como administrador" de la ventana.
-- Saber si está grabando: el icono redondo junto al reloj de Windows (al pasar el ratón muestra
-  el estado) y la cabecera de la ventana:
-    verde  = grabando bien; el punto parpadea cada segundo
-    ámbar  = la batería está aportando energía estando enchufado (el cargador no da abasto)
-    rojo   = no llegan muestras o la batería no responde
-- Cerrar: botón "Detener y cerrar", la X de la ventana o el menú del icono (pide confirmación).
-  Minimizar la ventana no detiene nada.
-- Pestaña "Programas que se abren y su ubicación": cada programa que se abre, con la ruta de su
-  archivo y quién lo abrió. Doble clic en uno para verlo en el Explorador.
-- Otro intervalo: "MonitorBateria.exe 2" graba cada 2 s (por defecto, cada 1 s).
+Funciona en Windows 10 y 11 sin instalar nada. No usa internet: todo se queda en tu equipo.
 
-SI EL EQUIPO SE APAGA
-Al volver a encenderlo, abre el monitor ANTES de volver a abrir el juego. Revisa qué pasó con
-los eventos de Windows y deja un FIN_DE_SESION.txt dentro de la carpeta de la sesión cortada,
-junto con una copia del registro de la partida (el juego lo sobrescribe al abrirlo otra vez).
 
-QUÉ MIDE SEGÚN LOS PERMISOS
+EMPEZAR
+1. Descomprime el .zip: clic derecho > «Extraer todo...» y elige una carpeta que no vayas a borrar,
+   por ejemplo Documentos. No lo abras desde dentro del .zip.
+2. Abre MonitorBateria.exe con doble clic.
+   La primera vez Windows puede decir «Windows protegió su PC», porque el programa no está firmado
+   por una empresa. Haz clic en «Más información» > «Ejecutar de todas formas».
+3. Déjalo abierto mientras usas el equipo o juegas. Puedes minimizar la ventana: sigue grabando.
+
+Para que mida también los FPS de los juegos, ábrelo como administrador: clic derecho en
+MonitorBateria.exe > «Ejecutar como administrador», o el botón «Reiniciar como administrador» de
+la ventana.
+
+
+¿ESTÁ GRABANDO?
+Mira el icono redondo junto al reloj de Windows (si no lo ves, pulsa la flechita ^ de esa zona) o
+la franja de arriba de la ventana:
+  verde = grabando bien; el punto parpadea cada segundo
+  ámbar = la batería está aportando energía estando enchufado (el cargador no da abasto)
+  rojo  = no llegan datos o la batería no responde
+Para cerrarlo: «Detener y cerrar», la X de la ventana o clic derecho en el icono > «Detener
+monitor». Siempre pide confirmación.
+
+
+VER EL INFORME
+Botón «Ver informe de todas las sesiones» de la ventana (o clic derecho en el icono del reloj, o
+doble clic en «Ver informe.bat» si el monitor está cerrado). Se abre una ventana negra con el
+progreso y después el informe en tu navegador.
+- Arriba: el resumen de todo lo grabado (sesiones, apagados bruscos, sesiones con avisos, juego
+  más usado, salud de la batería).
+- Filtros: haz clic en «Últimos 7 días», «Para revisar», «Con apagado brusco», el nombre de un
+  juego... para ver solo esas sesiones. «Todo» y «Todas» vuelven a mostrarlas todas.
+- Cada sesión: clic para ver su resumen y lo que encontró (grave, atención, info, bien), y el
+  botón «Ver todo el detalle de esta sesión» para la cronología, la batería cada 20 minutos, las
+  temperaturas, los FPS, la memoria, los programas que se abrieron (y cómo desinstalarlos si no
+  los quieres) y los avisos de Windows.
+La primera vez tarda unos segundos por cada sesión; después solo analiza las nuevas. El informe se
+guarda en C:\Users\<tu usuario>\MonitorBateria\informes\informe.html y se puede abrir sin internet.
+
+
+ABRIR AL ENCENDER EL EQUIPO (desactivado si no lo marcas)
+En la ventana, marca «Abrir el monitor al encender el equipo». Al encender, el monitor se abre
+solo y se queda como icono junto al reloj, sin mostrar la ventana.
+- Si lo marcas con el monitor abierto como administrador, al encender se abre como administrador
+  (con FPS) sin preguntar nada.
+- Si lo marcas sin administrador, se abre sin administrador (sin FPS). Para cambiarlo: «Reiniciar
+  como administrador», desmarca la casilla y vuelve a marcarla.
+Para quitarlo, desmarca la casilla. Si mueves la carpeta del monitor, ábrelo una vez desde la nueva
+carpeta para que se actualice.
+
+
+SI EL EQUIPO SE APAGA DE GOLPE
+Al volver a encenderlo, abre el monitor ANTES de volver a abrir el juego (o deja marcada la opción
+de abrir al encender). Revisa qué pasó con los avisos de Windows y lo deja anotado en esa sesión,
+junto con una copia del registro del juego (el juego lo sobrescribe al abrirlo otra vez). En el
+informe esa sesión sale como «Apagado brusco».
+
+
+QUÉ MIDE EN CADA EQUIPO
+- Batería: en cualquier portátil. En un PC de escritorio (sin batería) graba todo lo demás.
+- Consumo y temperatura del procesador: depende del equipo (en procesadores Intel, casi siempre).
+- Tarjeta gráfica: consumo, temperatura y frenos, solo en tarjetas NVIDIA. Con otras, el uso por
+  programa sí, pero no la temperatura.
+- FPS: con cualquier juego, abriendo el monitor como administrador.
+- Juegos: reconoce los instalados con Steam, Epic, Xbox, Riot, GOG, EA, Ubisoft, Rockstar y
+  Amazon, por la carpeta donde están.
+- Equipos MSI, como administrador: además, la corriente y la temperatura reales de la batería y
+  los ventiladores.
+
                                          normal        administrador
   Batería, CPU, GPU, temperaturas, RAM   sí            sí
-  FPS y tiempo de cada cuadro            no            sí (ETW, como PresentMon)
-  Procesos que se abren y cierran        cada 1 s      todos, aunque duren milisegundos,
-                                                       con su código de salida
-  Corriente y temperatura reales de la   no            sí, cada 2 s (datos del controlador de
-  batería, temperaturas y ventiladores                 MSI)
-  según el controlador del equipo
-La batería de este equipo no informa su temperatura a Windows, y Windows siempre muestra una
-tasa de carga de 0 aunque la batería se esté descargando. Por eso, con administrador, el aviso
-"la batería aporta energía estando enchufado" usa la corriente real que da el chip de la batería
-a través de MSI.
+  FPS y tiempo de cada cuadro            no            sí
+  Programas que se abren y cierran       cada 1 s      todos, aunque duren milisegundos
+  Datos de MSI (batería, ventiladores)   no            sí, solo en equipos MSI
 
-DÓNDE GUARDA
-En C:\Users\<usuario>\MonitorBateria\registros\AAAA-MM-DD_HH-MM-SS\ (fuera de OneDrive, para
-que OneDrive no esté subiendo archivos que cambian cada segundo mientras juegas).
+Consume muy poco (en un portátil de pruebas, el 0,2 % del procesador y unos 100 MB de RAM) y
+funciona con prioridad baja, así que el juego siempre tiene preferencia. Al cerrarlo no queda
+nada funcionando.
+
+
+DÓNDE GUARDA Y CÓMO QUITARLO
+Todo va a C:\Users\<tu usuario>\MonitorBateria\ (registros\ con lo grabado e informes\ con los
+informes). Para quitarlo del todo: desmarca «Abrir el monitor al encender el equipo», ciérralo y
+borra la carpeta del programa y la carpeta MonitorBateria de tu usuario. No instala nada más.
+
+
+DETALLES TÉCNICOS
+Cada sesión es una carpeta registros\AAAA-MM-DD_HH-MM-SS\. Cada fila se escribe en el disco al
+momento, así que si el equipo se apaga de golpe los datos quedan guardados hasta el último segundo.
 - sistema.csv: una fila por segundo con la batería (%, mWh, tasa de carga o descarga en mW,
   voltaje), el cargador, la CPU (uso, MHz, vatios, temperatura, limitación térmica), la GPU
   (uso, vatios medios e instantáneos, temperatura, relojes, motivo de limitación), la RAM,
   el juego abierto, sus FPS y el plan de energía.
 - fps.csv: FPS y tiempos de cuadro (medio, peor y percentil 99) de cada proceso que dibuja.
-- procesos.csv: cada 3 s, los procesos con más CPU y GPU, y los totales de Chrome, Discord,
-  Wallpaper Engine, Steam, los juegos, etc.
+- procesos.csv: cada 3 s, los procesos con más CPU y GPU, y los totales de los juegos, Chrome,
+  Discord, Steam, etc.
 - procesos_inicio_fin.csv: cada programa que se abre o se cierra, con su ruta, quién lo abrió,
   cuánto vivió y su código de salida.
 - procesos_al_inicio.csv: todo lo que ya estaba abierto al arrancar el monitor, con su ruta.
-- rutas_procesos.csv: la ubicación de cada programa que aparece durante la sesión (una fila por
-  cada nombre + ruta distinta). Sin administrador, Windows no da la ruta de los procesos
-  protegidos (servicios del sistema, antivirus...).
+- rutas_procesos.csv: la ubicación de cada programa que aparece durante la sesión.
 - msi_wmi.csv: datos de MSI en crudo (solo con administrador; solo se apuntan los cambios).
-- eventos.csv: cambios importantes. Por ejemplo: se conecta o desconecta el cargador, empieza
-  o deja de cargar, la batería aporta energía estando enchufado, cambia la capacidad, cae el
-  voltaje de golpe, hay limitación térmica o de la GPU, se abre o cierra un juego, cambian las
-  pantallas o Windows registra un evento de energía.
+- eventos.csv: cambios importantes (cargador, carga, la batería aporta energía enchufado,
+  capacidad, caídas de voltaje, limitaciones, juegos que se abren o cierran, pantallas, avisos de
+  energía de Windows).
 - info.txt: datos del equipo, la batería, las pantallas y el plan de energía al empezar.
 - informe_bateria_inicio.xml: informe de batería de Windows (powercfg /batteryreport).
-- juegos\: configuración gráfica al abrir cada juego y su registro al cerrarlo.
+- juegos\: configuración gráfica al abrir algunos juegos y su registro al cerrarlos.
 - FIN_DE_SESION.txt: cómo terminó la sesión.
-
-CONSUMO
-Medido en este equipo con Rocket League abierto: 0,2 % de la CPU total y unos 100 MB de RAM
-(incluido nvidia-smi). Funciona con prioridad baja, así que el juego siempre tiene preferencia.
-Al cerrarlo no queda nada funcionando.
-
 Los CSV usan coma como separador y punto como decimal.
 
-ANALIZAR LO GRABADO
-Doble clic en "Analizar registros.bat". Analiza las sesiones de las últimas 24 horas y abre en el
-navegador un informe con:
-- Arriba: si el monitor grabó bien (inicio, fin, muestras, huecos, cómo terminó), los datos clave
-  de la batería, el consumo y las temperaturas, los juegos con sus horarios y FPS, las aplicaciones
-  abiertas, los procesos en segundo plano que más CPU usaron y la lista de lo raro que encontró
-  (grave, atención, info, bien).
-- Debajo, en secciones desplegables: cronología, batería y cargador (cada 20 minutos y según el
-  consumo), temperaturas y limitaciones, FPS, memoria, programas que se abrieron (con su firma
-  digital), eventos de Windows, los últimos 30 segundos grabados y todos los datos de MSI.
-- Cada aplicación y proceso lleva su ubicación y el programa instalado al que pertenece. La
-  sección "Programas instalados detrás de lo que se ejecutó" dice cómo desinstalar cada uno:
-  desde Configuración > Aplicaciones (con el nombre exacto con el que aparece ahí), desde Steam,
-  desde la app Xbox o la Store, o si es parte de Windows o de un controlador y no se desinstala.
-  También muestra el comando de desinstalación que registró el propio programa.
-Los informes se guardan en C:\Users\<usuario>\MonitorBateria\informes\.
-Otros periodos, desde PowerShell o el Símbolo del sistema en esta carpeta:
-  "Analizar registros.bat" -Horas 72
-  "Analizar registros.bat" -Todas
-  "Analizar registros.bat" -Sesion 2026-11-18_20-13-55
-No necesita administrador ni cambia nada del equipo. Tarda unos 20 s por cada 4-5 horas grabadas.
+Informe desde PowerShell, en la carpeta del programa:
+  .\analizar.ps1              todas las sesiones (lo ya analizado se reutiliza)
+  .\analizar.ps1 -Rehacer     vuelve a analizarlas todas
+Otro intervalo de grabación: "MonitorBateria.exe 2" graba cada 2 s (por defecto, cada 1 s).
 
-RECOMPILAR
-compilar.bat usa el compilador de C# que ya trae Windows.
+Compilar: compilar.bat usa el compilador de C# que ya trae Windows y prepara
+para_compartir\MonitorBateria.zip, que es lo que hay que pasar a otras personas.

@@ -1,5 +1,6 @@
 // MonitorBateria: registra cada segundo la batería, la energía, las temperaturas, la GPU, los FPS y
-// los procesos, para diagnosticar apagados del portátil. No arranca con Windows: se abre a mano.
+// los procesos, para diagnosticar apagados del portátil. Se abre a mano; opcionalmente (desactivado
+// por defecto) también al encender el equipo.
 // Con permisos de administrador también mide los FPS (ETW), todos los procesos al instante (WMI)
 // y los datos que publica el controlador del equipo de MSI (WMI).
 // Está escrito en C# 5 para compilar con el csc.exe que ya trae Windows (ver compilar.bat).
@@ -16,7 +17,9 @@ using System.Linq;
 using System.Management;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Security;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -40,8 +43,8 @@ namespace MonitorBateria
         static readonly object lockFin = new object();
         static bool finalizado;
 
-        internal static bool EsAdmin;
-        internal static string DirRegistros, DirSesion;
+        internal static bool EsAdmin, SinBateria;
+        internal static string DirBase, DirRegistros, DirSesion;
         static string archivoActiva;
         static Registro logSistema, logProcesos, logEventos, logNuevos, logFps, logMsi, logRutas;
 
@@ -82,6 +85,10 @@ namespace MonitorBateria
         static string prevFrenosGpu = "", prevPlan = "", prevModo = "";
         static HashSet<string> juegosPrev = new HashSet<string>();
         static volatile string juegoActual = "";
+        // Juego de cada proceso abierto (pid -> nombre), y lo ya averiguado de cada proceso (pid -> creación, juego o "")
+        static volatile Dictionary<int, string> juegoPorPid = new Dictionary<int, string>();
+        static readonly Dictionary<int, KeyValuePair<long, string>> juegoCache = new Dictionary<int, KeyValuePair<long, string>>();
+        static int vueltasJuegos;
         static volatile Dictionary<int, UsoGpu> gpuPorPid = new Dictionary<int, UsoGpu>();
         internal static volatile string Plan = "", Modo = "";
 
@@ -95,6 +102,7 @@ namespace MonitorBateria
         static DateTime propioHoraPrev = DateTime.MinValue;
         internal static volatile string PropioTexto = "midiendo...";
 
+        // Juegos con nombre fijo. El resto se reconoce por la carpeta donde están instalados (ver JuegoDe).
         internal static readonly Dictionary<string, string> Juegos = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             { "RocketLeague.exe", "Rocket League" },
@@ -104,6 +112,22 @@ namespace MonitorBateria
             { "RelicCardinal.exe", "Age of Empires IV" },
             { "Frostpunk2-Win64-Shipping.exe", "Frostpunk 2" },
         };
+
+        // Carpetas donde instalan los juegos Steam, Epic, Xbox, Riot, GOG, EA, Ubisoft, Rockstar, Amazon e itch.io.
+        // El grupo 1 es la carpeta del juego.
+        static readonly Regex CarpetaJuegos = new Regex(@"\\(?:steamapps\\common|Epic Games|XboxGames|Riot Games|GOG Galaxy\\Games|GOG Games|EA Games|" +
+            @"Electronic Arts|Ubisoft Game Launcher\\games|Rockstar Games|Amazon Games\\Library|itch\\apps)\\([^\\]+)\\", RegexOptions.IgnoreCase);
+        // Lo que vive en esas carpetas pero no es el juego: lanzadores, antitrampas, informes de errores, instaladores...
+        static readonly Regex NoEsJuego = new Regex(@"crash(handler|pad|sender|report)|report|anticheat|battleye|^be(service|launcher)|launcher|redist|setup|unins|install|prereq|" +
+            @"helper|updat|overlay|cefprocess|dxsetup|dotnet|sentry|bugsplat|^steam|^epic|^origin|^ea(desktop|app|connect)|^upc\.exe|^galaxy|" +
+            @"^riot|^vgc|^vgtray|^socialclub|^rockstarservice|^playgtav\.exe$|" +
+            // Aplicaciones de Steam que no son juegos y suelen estar abiertas mientras se juega
+            @"wallpaper|losslessscaling|bongo|soundpad|^obs(32|64)?\.exe$|^blender|vtube|desktopmate|^krita|^aseprite", RegexOptions.IgnoreCase);
+        static readonly Regex CarpetaNoJuego = new Regex(@"^(Steamworks Shared|SteamVR|Steam Controller Configs|Steam Link|Riot Client|Launcher|EA Desktop|" +
+            @"EA app|Epic Online Services|DirectXRedist|Social Club|wallpaper_engine|Wallpaper Engine|Lossless Scaling|BongoCat|Bongo Cat|Banana|" +
+            @"Soundpad|OBS Studio|Blender|VTube Studio|Desktop Mate|Krita|Aseprite|Spacewar)$", RegexOptions.IgnoreCase);
+        // Nombres de producto que no dicen qué juego es (el del motor, el del lanzador...)
+        static readonly Regex NombreGenerico = new Regex(@"unreal|unity|bootstrap|launcher|engine|^game$|\.exe$|microsoft|^bink", RegexOptions.IgnoreCase);
 
         // Procesos que se registran siempre (sumando todas sus instancias), aunque no estén en el top
         static readonly HashSet<string> Vigilados = new HashSet<string>(new[]
@@ -134,17 +158,23 @@ namespace MonitorBateria
         [STAThread]
         static int Main(string[] args)
         {
-            bool esperar = false, sinVentana = false;
-            string captura = null;
+            bool esperar = false, sinVentana = false, alEncender = false;
+            string captura = null, autoInicio = null, carpeta = null;
             foreach (string a in args)
             {
                 int s;
                 if (a.StartsWith("--duracion=") && int.TryParse(a.Substring(11), out s)) duracionMax = s;
                 else if (a.StartsWith("--captura=")) captura = a.Substring(10);
+                else if (a.StartsWith("--carpeta=")) carpeta = a.Substring(10);          // pruebas: graba en otra carpeta
+                else if (a.StartsWith("--autoinicio=")) autoInicio = a.Substring(13);    // ayudante con permisos de administrador
                 else if (a == "--esperar") esperar = true;
                 else if (a == "--sin-ventana") sinVentana = true;
+                else if (a == "--inicio") alEncender = true;                             // abierto al encender el equipo
                 else if (int.TryParse(a, out s) && s >= 1 && s <= 60) Intervalo = s;
             }
+            // Ayudante: solo crea o quita la tarea de inicio (necesita administrador) y termina
+            if (autoInicio != null) return AutoInicio.Ayudante(autoInicio);
+
             if (!sinVentana)
             {
                 Nativo.SetProcessDPIAware();
@@ -152,6 +182,15 @@ namespace MonitorBateria
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
                 Application.ThreadException += (s, e) => Evento("ERROR", "Ventana: " + e.Exception.Message);
+            }
+
+            // Abierto desde dentro del .zip: Windows lo copia a una carpeta temporal que luego borra
+            if (!sinVentana && EnCarpetaTemporal())
+            {
+                MessageBox.Show("Parece que abriste el monitor sin descomprimir el archivo .zip.\n\n" +
+                    "Haz clic derecho en el .zip > «Extraer todo...», elige una carpeta (por ejemplo Documentos) " +
+                    "y abre MonitorBateria.exe desde la carpeta extraída.", "Monitor de batería", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return 3;
             }
 
             // Una sola instancia. Al reiniciar como administrador, la nueva espera a que cierre la anterior.
@@ -162,7 +201,8 @@ namespace MonitorBateria
             catch (UnauthorizedAccessException) { unico = false; }   // la tiene una instancia de administrador
             if (!unico)
             {
-                if (!sinVentana)
+                // Al encender el equipo no se avisa: ya hay uno grabando
+                if (!sinVentana && !alEncender)
                     MessageBox.Show("El monitor ya está abierto. Busca su icono junto al reloj de Windows.", "Monitor de batería",
                         MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return 1;
@@ -170,7 +210,13 @@ namespace MonitorBateria
 
             try
             {
-                Iniciar();
+                try { Iniciar(carpeta); }
+                catch (Exception ex)
+                {
+                    if (!sinVentana)
+                        MessageBox.Show("No se pudo iniciar el monitor:\n\n" + ex.Message, "Monitor de batería", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return 2;
+                }
                 var hilo = new Thread(Bucle);
                 hilo.IsBackground = true;
                 hilo.Name = "muestreo";
@@ -178,7 +224,7 @@ namespace MonitorBateria
                 if (sinVentana) hilo.Join();
                 else
                 {
-                    Application.Run(new Ventana(captura));
+                    Application.Run(new Ventana(captura, alEncender));
                     Salir = true;
                     hilo.Join(3000);
                 }
@@ -191,7 +237,20 @@ namespace MonitorBateria
             return 0;
         }
 
-        static void Iniciar()
+        // Copiado a la carpeta temporal: abierto desde dentro de un .zip sin descomprimirlo
+        static bool EnCarpetaTemporal()
+        {
+            try
+            {
+                string dir = Path.GetFullPath(Application.StartupPath).TrimEnd('\\') + "\\";
+                string tmp = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\') + "\\";
+                return dir.StartsWith(tmp, StringComparison.OrdinalIgnoreCase) ||
+                    dir.IndexOf("\\AppData\\Local\\Temp\\", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch { return false; }
+        }
+
+        static void Iniciar(string carpeta)
         {
             // Prioridad baja: si el juego necesita la CPU, el monitor cede
             try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
@@ -200,7 +259,10 @@ namespace MonitorBateria
             AppDomain.CurrentDomain.UnhandledException += (s, e) => Evento("ERROR_FATAL", Convert.ToString(e.ExceptionObject));
 
             // Fuera de OneDrive: un archivo que cambia cada segundo haría que OneDrive lo subiera sin parar
-            DirRegistros = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "MonitorBateria", "registros");
+            DirBase = string.IsNullOrEmpty(carpeta)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "MonitorBateria")
+                : Path.GetFullPath(carpeta);
+            DirRegistros = Path.Combine(DirBase, "registros");
             Directory.CreateDirectory(DirRegistros);
             Inicio = DateTime.Now;
             DirSesion = Path.Combine(DirRegistros, Inicio.ToString("yyyy-MM-dd_HH-mm-ss", Inv));
@@ -215,7 +277,14 @@ namespace MonitorBateria
             File.WriteAllText(archivoActiva, Path.GetFileName(DirSesion));
 
             bat = new Bateria();
-            if (!bat.Abrir()) Evento("AVISO", "No se pudo abrir la batería");
+            if (!bat.Abrir())
+            {
+                // Un PC de escritorio no tiene batería: no es un fallo, se graba todo lo demás
+                SYSTEM_POWER_STATUS sps;
+                SinBateria = Nativo.GetSystemPowerStatus(out sps) && (sps.BatteryFlag & 128) != 0;
+                if (SinBateria) Evento("INFO", "Este equipo no tiene batería: se graba el resto de datos");
+                else Evento("AVISO", "No se pudo abrir la batería");
+            }
             cont = new Contadores();
             nv = new Nvidia(CrearTrabajo());
             nv.Asegurar(Intervalo * 1000);
@@ -323,9 +392,9 @@ namespace MonitorBateria
             l.Hora = ahora;
 
             // Batería (IOCTL directo al controlador: lo mismo que lee Windows, sin pasar por WMI)
-            uint est, cap, volt;
-            int tasa;
-            l.BatOk = bat.LeerEstado(out est, out cap, out volt, out tasa);
+            uint est = 0, cap = 0, volt = 0;
+            int tasa = 0;
+            l.BatOk = !SinBateria && bat.LeerEstado(out est, out cap, out volt, out tasa);
             if (l.BatOk && (k % CadaInfoBateria == 0 || bat.Completa == 0)) bat.LeerInfo();
             SYSTEM_POWER_STATUS sps;
             Nativo.GetSystemPowerStatus(out sps);
@@ -409,7 +478,7 @@ namespace MonitorBateria
                 F(l.WIgpu, 2), F(l.WDram, 2), F(l.TempAcpi, 1), F(l.LimPasivo, 0), F(l.RazTerm, 0), F(l.GW, 2), F(l.GWInst, 2),
                 F(l.GLim, 0), F(l.GUso, 0), F(l.GMemUso, 0), F(l.GTemp, 1), F(l.GMhz, 0), F(l.GMemMhz, 0), Q(l.GP), Q(l.GRazHex),
                 Q(l.GRaz), F(l.GVram, 0), F(l.CpuMasGpu, 1), F(l.RamLibre, 0), F(l.RamComp, 1), Q(juegoActual), F(l.Fps, 1),
-                F(l.FtProm, 2), F(l.FtMax, 2), F(l.FtP99, 2), Q(Plan), Q(Modo), B(l.BatOk),
+                F(l.FtProm, 2), F(l.FtMax, 2), F(l.FtP99, 2), Q(Plan), Q(Modo), SinBateria ? "" : B(l.BatOk),
                 l.Msi == null ? "" : F(l.Msi.Ma, 0), l.Msi == null ? "" : F(l.Msi.TempC, 1), l.Msi == null ? "" : F(l.Msi.RestanteMah, 0),
                 l.Msi == null ? "" : F(l.Msi.CompletaMah, 0), l.Msi == null ? "" : F(l.Msi.CpuC, 0), l.Msi == null ? "" : F(l.Msi.GpuC, 0),
                 l.Msi == null ? "" : F(l.Msi.VentCpu, 0), l.Msi == null ? "" : F(l.Msi.VentGpu, 0));
@@ -429,7 +498,7 @@ namespace MonitorBateria
                 Evento("BATERIA", prevPct + " % -> " + l.PctWin + " %" + (l.Ac ? " (enchufado)" : " (sin cargador)"));
             if (l.PctWin >= 0) prevPct = l.PctWin;
 
-            if (l.BatOk != prevBatOk) Evento("BATERIA", l.BatOk ? "Vuelve a responder" : "NO RESPONDE: el controlador no da datos de la batería");
+            if (!SinBateria && l.BatOk != prevBatOk) Evento("BATERIA", l.BatOk ? "Vuelve a responder" : "NO RESPONDE: el controlador no da datos de la batería");
             prevBatOk = l.BatOk;
 
             if (bat.Completa != 0 && prevCompleta != 0 && bat.Completa != prevCompleta)
@@ -503,7 +572,8 @@ namespace MonitorBateria
                 gpu.TryGetValue(p.Pid, out u);
                 logProcesos.Linea(FilaProceso(h, "top", p.Pid, p.Nombre, 1, p.CpuPct, p.WorkingSet, p.Privada, p.Hilos, u));
             }
-            foreach (var grupo in lista.Where(x => Vigilados.Contains(x.Nombre)).GroupBy(x => x.Nombre, StringComparer.OrdinalIgnoreCase))
+            var jp = juegoPorPid;
+            foreach (var grupo in lista.Where(x => Vigilados.Contains(x.Nombre) || jp.ContainsKey(x.Pid)).GroupBy(x => x.Nombre, StringComparer.OrdinalIgnoreCase))
             {
                 UsoGpu mejor = null;
                 foreach (var p in grupo)
@@ -661,12 +731,13 @@ namespace MonitorBateria
             if (est.Count > 0) logFps.Volcar();
             EstadoFps = "activo · " + fps.Eventos.ToString("N0", Es) + " cuadros contados";
 
-            Fps.Estad juego = est.FirstOrDefault(x => Juegos.ContainsKey(NombreDe(actual, x.Pid)));
+            var jp = juegoPorPid;
+            Fps.Estad juego = est.FirstOrDefault(x => jp.ContainsKey(x.Pid));
             if (juego != null)
             {
                 l.Fps = juego.Fps; l.FtProm = juego.PromMs; l.FtMax = juego.MaxMs; l.FtP99 = juego.P99Ms;
                 l.FpsTexto = string.Format(Es, "{0}: {1:N0} FPS · cuadro medio {2} · peor {3} · 1 % peores {4}",
-                    Juegos[NombreDe(actual, juego.Pid)], juego.Fps, D(juego.PromMs, 1, " ms"), D(juego.MaxMs, 1, " ms"), D(juego.P99Ms, 1, " ms"));
+                    jp[juego.Pid], juego.Fps, D(juego.PromMs, 1, " ms"), D(juego.MaxMs, 1, " ms"), D(juego.P99Ms, 1, " ms"));
             }
             else if (juegoActual != "") l.FpsTexto = juegoActual + ": sin cuadros en el último segundo (menú, pausa o minimizado)";
             else if (est.Count > 0) l.FpsTexto = string.Format(Es, "sin juego abierto · {0}: {1:N0} FPS", NombreDe(actual, est[0].Pid), est[0].Fps);
@@ -681,12 +752,18 @@ namespace MonitorBateria
 
         static void ActualizarJuegos()
         {
+            var actual = procs.Actual;
             var ahora = new HashSet<string>();
-            foreach (var p in procs.Actual.Values)
+            var porPid = new Dictionary<int, string>();
+            foreach (var p in actual.Values)
             {
-                string j;
-                if (Juegos.TryGetValue(p.Nombre, out j)) ahora.Add(j);
+                string j = JuegoDe(p);
+                if (j != "") { ahora.Add(j); porPid[p.Pid] = j; }
             }
+            juegoPorPid = porPid;
+            // Lo averiguado de procesos que ya se cerraron no hace falta
+            if (++vueltasJuegos % 60 == 0)
+                foreach (int pid in juegoCache.Keys.Where(x => !actual.ContainsKey(x)).ToList()) juegoCache.Remove(pid);
             string hora = DateTime.Now.ToString("HHmmss", Inv);
             foreach (string j in ahora)
                 if (!juegosPrev.Contains(j))
@@ -702,6 +779,42 @@ namespace MonitorBateria
                 }
             juegosPrev = ahora;
             juegoActual = string.Join(" + ", ahora.ToArray());
+        }
+
+        // Nombre del juego al que pertenece un proceso, o "" si no es un juego. Se averigua una vez por proceso:
+        // los de la lista fija por su nombre y el resto por la carpeta de juegos donde está su ejecutable.
+        static string JuegoDe(InfoProc p)
+        {
+            string j;
+            if (Juegos.TryGetValue(p.Nombre, out j)) return j;
+            if (p.Pid <= 4) return "";
+            KeyValuePair<long, string> c;
+            if (juegoCache.TryGetValue(p.Pid, out c) && c.Key == p.Creacion) return c.Value;
+            string res = "";
+            if (!NoEsJuego.IsMatch(p.Nombre))
+            {
+                string ruta = RutaProceso(p.Pid);
+                Match m = ruta == "" ? Match.Empty : CarpetaJuegos.Match(ruta);
+                if (m.Success && !CarpetaNoJuego.IsMatch(m.Groups[1].Value)) res = NombreJuego(ruta, m.Groups[1].Value);
+            }
+            juegoCache[p.Pid] = new KeyValuePair<long, string>(p.Creacion, res);
+            return res;
+        }
+
+        // El nombre del producto que trae el ejecutable (p. ej. "Rocket League") o, si no dice nada útil, la carpeta
+        static string NombreJuego(string ruta, string carpeta)
+        {
+            try
+            {
+                var v = FileVersionInfo.GetVersionInfo(ruta);
+                foreach (string n in new[] { v.ProductName, v.FileDescription })
+                {
+                    string t = (n ?? "").Replace("™", "").Replace("®", "").Replace("©", "").Trim();
+                    if (t.Length >= 2 && t.Length <= 60 && !NombreGenerico.IsMatch(t)) return t;
+                }
+            }
+            catch { }
+            return carpeta;
         }
 
         static void LeerPlan()
@@ -787,6 +900,12 @@ namespace MonitorBateria
                 Msi = nuevo;
                 logMsi.Volcar();
                 if (todas) EstadoMsi = ok + " de " + ClasesMsi.Length + " clases · " + previo.Count + " valores";
+                if (vuelta == 0 && ok == 0)
+                {
+                    // No es un equipo MSI (o su controlador no publica datos): no se vuelve a preguntar
+                    EstadoMsi = "no disponibles (solo en equipos MSI)";
+                    return;
+                }
                 vuelta++;
                 for (int i = 0; i < SegundosBateriaMsi * 10 && !Salir; i++) Thread.Sleep(100);
             }
@@ -1032,7 +1151,8 @@ namespace MonitorBateria
             sb.AppendLine("CPU: " + Reg(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString").Trim() +
                 " (" + Environment.ProcessorCount + " hilos, base " + F(cont.MhzBase, 0) + " MHz)");
             double t = bat.Temperatura();
-            sb.AppendLine("Batería: química " + bat.Quimica + ", diseño " + bat.Disenada + " mWh, completa " + bat.Completa + " mWh (salud " + SaludTxt() +
+            if (SinBateria) sb.AppendLine("Batería: no tiene (equipo de escritorio o batería quitada)");
+            else sb.AppendLine("Batería: química " + bat.Quimica + ", diseño " + bat.Disenada + " mWh, completa " + bat.Completa + " mWh (salud " + SaludTxt() +
                 "), ciclos " + bat.Ciclos + ", temperatura " + (double.IsNaN(t) ? "no la informa" : F(t, 1) + " °C"));
             sb.AppendLine("Pantallas: " + Pantallas);
             sb.AppendLine("Plan de energía: " + Plan + "; modo " + Modo);
@@ -1045,7 +1165,8 @@ namespace MonitorBateria
                 var extra = new StringBuilder();
                 extra.AppendLine();
                 extra.AppendLine("== GPU (nvidia-smi) ==");
-                extra.AppendLine(Ejecutar("nvidia-smi.exe", "--query-gpu=name,driver_version,vbios_version,power.limit,power.default_limit,power.max_limit --format=csv").Trim());
+                extra.AppendLine(nv.NoDisponible ? "No hay nvidia-smi: este equipo no tiene una GPU NVIDIA (o falta su controlador)."
+                    : Ejecutar("nvidia-smi.exe", "--query-gpu=name,driver_version,vbios_version,power.limit,power.default_limit,power.max_limit --format=csv").Trim());
                 extra.AppendLine();
                 extra.AppendLine("== Turbo del CPU (PERFBOOSTMODE) y estado máximo (PROCTHROTTLEMAX) en el plan activo ==");
                 foreach (string ajuste in new[] { "PERFBOOSTMODE", "PROCTHROTTLEMAX" })
@@ -1254,13 +1375,19 @@ namespace MonitorBateria
         readonly System.Windows.Forms.Timer reloj;
         readonly Icon icVerde, icAmbar, icRojo;
         readonly string captura;
+        readonly CheckBox chkInicio;
+        readonly Label lblInicio;
+        readonly Button btnInforme;
+        readonly bool oculta;   // abierto al encender el equipo: empieza solo con el icono junto al reloj
+        Process procInforme;
         int versionEventos = -1, ticks;
-        bool latido, cerrarSinPreguntar;
+        bool latido, cerrarSinPreguntar, primeraVez = true, cambiandoInicio;
         Color colorActual = Verde;
 
-        public Ventana(string captura)
+        public Ventana(string captura, bool oculta)
         {
             this.captura = captura;
+            this.oculta = oculta && captura == null;
             float esc;
             using (var g = CreateGraphics()) esc = g.DpiX / 96f;
             Func<int, int> S = v => (int)Math.Round(v * esc);
@@ -1270,18 +1397,19 @@ namespace MonitorBateria
             BackColor = Color.White;
             StartPosition = FormStartPosition.CenterScreen;
             if (captura != null) { StartPosition = FormStartPosition.Manual; Location = new Point(-20000, -20000); }   // prueba: fuera de la pantalla
-            ClientSize = new Size(S(900), S(720));
-            MinimumSize = new Size(S(640), S(480));
+            ClientSize = new Size(S(900), S(780));
+            MinimumSize = new Size(S(640), S(520));
             icVerde = Circulo(Color.FromArgb(34, 197, 94));
             icAmbar = Circulo(Color.FromArgb(245, 158, 11));
             icRojo = Circulo(Color.FromArgb(239, 68, 68));
             Icon = icVerde;
 
-            var raiz = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 7, Margin = Padding.Empty, Padding = Padding.Empty };
+            var raiz = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 8, Margin = Padding.Empty, Padding = Padding.Empty };
             raiz.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             raiz.RowStyles.Add(new RowStyle(SizeType.Absolute, S(74)));
             for (int i = 0; i < 4; i++) raiz.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             raiz.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            raiz.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             raiz.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             // Cabecera: verde grabando, ámbar si la batería aporta energía enchufado, rojo si algo falla
@@ -1342,19 +1470,38 @@ namespace MonitorBateria
             pestanas.TabPages.Add(pAbiertos);
             raiz.Controls.Add(pestanas, 0, 5);
 
+            // Abrir al encender el equipo (desactivado por defecto)
+            var filaInicio = new FlowLayoutPanel
+            {
+                AutoSize = true, Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false,
+                Padding = new Padding(S(12), S(10), S(12), 0), Margin = Padding.Empty
+            };
+            chkInicio = new CheckBox { Text = "Abrir el monitor al encender el equipo", AutoSize = true, Margin = new Padding(0, 0, 0, S(2)) };
+            lblInicio = new Label { AutoSize = true, ForeColor = Color.FromArgb(105, 105, 105), Margin = new Padding(S(18), 0, 0, 0) };
+            filaInicio.Controls.Add(chkInicio);
+            filaInicio.Controls.Add(lblInicio);
+            filaInicio.Resize += (s, e) => lblInicio.MaximumSize = new Size(Math.Max(S(200), filaInicio.ClientSize.Width - S(50)), 0);
+            raiz.Controls.Add(filaInicio, 0, 6);
+            RefrescarInicio(true);
+            chkInicio.CheckedChanged += (s, e) => { if (!cambiandoInicio) CambiarInicio(chkInicio.Checked); };
+
             var botones = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(S(10), S(8), S(10), S(10)), Margin = Padding.Empty };
             var btnDetener = new Button { Text = "Detener y cerrar", AutoSize = true, FlatStyle = FlatStyle.System };
             btnDetener.Click += (s, e) => Close();
             var btnCarpeta = new Button { Text = "Abrir carpeta de registros", AutoSize = true, FlatStyle = FlatStyle.System };
             btnCarpeta.Click += (s, e) => AbrirCarpeta();
+            btnInforme = new Button { Text = "Ver informe de todas las sesiones", AutoSize = true, FlatStyle = FlatStyle.System };
+            btnInforme.Click += (s, e) => VerInforme();
             botones.Controls.Add(btnDetener);
             botones.Controls.Add(btnCarpeta);
-            raiz.Controls.Add(botones, 0, 6);
+            botones.Controls.Add(btnInforme);
+            raiz.Controls.Add(botones, 0, 7);
             Controls.Add(raiz);
 
             // Icono junto al reloj: se ve que está grabando aunque la ventana esté detrás del juego
             var menu = new ContextMenuStrip();
             menu.Items.Add("Mostrar ventana", null, (s, e) => Mostrar());
+            menu.Items.Add("Ver informe de todas las sesiones", null, (s, e) => VerInforme());
             menu.Items.Add("Abrir carpeta de registros", null, (s, e) => AbrirCarpeta());
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Detener monitor", null, (s, e) => { Mostrar(); Close(); });
@@ -1376,7 +1523,7 @@ namespace MonitorBateria
             bool parado = hace > Math.Max(6, Program.Intervalo * 5);
             double aporte = l == null ? double.NaN : Program.AporteBateriaW(l);
             bool deficit = !double.IsNaN(aporte) && aporte > 0;
-            bool batMal = l != null && !l.BatOk;
+            bool batMal = l != null && !l.BatOk && !Program.SinBateria;
 
             Color c = parado || batMal ? Rojo : deficit ? Ambar : Verde;
             if (c != colorActual)
@@ -1391,7 +1538,7 @@ namespace MonitorBateria
                 (l != null && l.PctWin >= 0 ? " · " + l.PctWin + " %" : "") + (l != null ? " · " + Program.D(l.CpuMasGpu, 0, " W") : "");
             bandeja.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
             if (Program.TerminadoPorDuracion) { cerrarSinPreguntar = true; Close(); return; }
-            if (WindowState == FormWindowState.Minimized) return;   // minimizada: solo el icono, menos trabajo
+            if (!Visible || WindowState == FormWindowState.Minimized) return;   // oculta o minimizada: solo el icono, menos trabajo
 
             latido = !latido;   // el punto parpadea: si deja de parpadear, la ventana está colgada
             lblEstado.Text = parado ? "■ SIN MUESTRAS" : (latido ? "● " : "○ ") + "GRABANDO";
@@ -1399,15 +1546,21 @@ namespace MonitorBateria
             lblDetalle.Text = string.Format(Program.Es, "{0:00}:{1:mm\\:ss} grabando · {2:N0} muestras · última hace {3:N0} s · una cada {4} s",
                 (int)d.TotalHours, d, Program.Muestras, hace, Program.Intervalo);
             lblModo.Text = Program.EsAdmin
-                ? "Administrador ✓   FPS: " + Program.EstadoFps + "   ·   procesos: " + Program.EstadoProcesos + "   ·   datos MSI: " + Program.EstadoMsi
-                : "Sin administrador: no se miden los FPS ni los datos de MSI, y los procesos se revisan cada " + Program.Intervalo + " s.";
+                ? "Administrador ✓   FPS: " + Program.EstadoFps + "   ·   procesos: " + Program.EstadoProcesos + "   ·   datos del fabricante: " + Program.EstadoMsi
+                : "Sin administrador: no se miden los FPS y los procesos se revisan cada " + Program.Intervalo + " s.";
 
             if (parado) MostrarAviso("El monitor no registra muestras desde hace " + hace.ToString("N0", Program.Es) + " s.");
             else if (batMal) MostrarAviso("La batería no responde: el controlador no da datos.");
             else if (deficit) MostrarAviso(string.Format(Program.Es, "La batería está aportando {0:N1} W estando enchufado: el cargador no da abasto en este momento.", aporte));
             else if (lblAviso.Visible) lblAviso.Visible = false;
 
-            if (l != null)
+            if (l != null && Program.SinBateria)
+            {
+                V("Batería", "este equipo no tiene batería (se graba todo lo demás)");
+                V("Carga / descarga", "n/d");
+                V("Temp. batería", "n/d");
+            }
+            else if (l != null)
             {
                 string estado = l.Cargando ? "cargando" : l.Descargando ? "descargando" : "ni carga ni descarga";
                 V("Batería", string.Format(Program.Es, "cargador {0} · {1} · {2} ({3} / {4} mWh) · salud {5}{6}",
@@ -1419,12 +1572,15 @@ namespace MonitorBateria
                     carga = string.Format(Program.Es, "corriente real {0:N0} mA (≈ {1:N1} W; negativa = se descarga) · ", l.Msi.Ma,
                         l.Msi.Ma * (double.IsNaN(l.VoltMv) ? 12000 : l.VoltMv) / 1e6) + carga;
                 V("Carga / descarga", carga);
-                string temp = "la batería no la informa a Windows" + (Program.EsAdmin ? "" : " (con administrador se lee del chip)");
+                string temp = "la batería no la informa a Windows" + (Program.EsAdmin ? "" : " (en equipos MSI, con administrador se lee del chip)");
                 if (l.Msi != null && !double.IsNaN(l.Msi.TempC))
                     temp = Program.D(l.Msi.TempC, 1, " °C") + string.Format(Program.Es, " según el chip · capacidad del chip {0:N0} de {1:N0} mAh ({2:N1} % de salud)",
                         l.Msi.CompletaMah, l.Msi.DisenoMah, 100 * l.Msi.CompletaMah / l.Msi.DisenoMah);
                 else if (!double.IsNaN(l.TempBat)) temp = Program.D(l.TempBat, 1, " °C");
                 V("Temp. batería", temp);
+            }
+            if (l != null)
+            {
                 V("CPU", string.Format(Program.Es, "uso {0} · {1} ({2}) · {3} (núcleos {4} · iGPU {5} · RAM {6}) · {7} · límite térmico {8}",
                     Program.D(l.CpuUso, 0, " %"), Program.D(l.CpuMhz, 0, " MHz"), Program.D(l.CpuRend, 0, " %"), Program.D(l.WPaq, 1, " W"),
                     Program.D(l.WNuc, 1, ""), Program.D(l.WIgpu, 1, ""), Program.D(l.WDram, 1, ""), Program.D(l.TempAcpi, 0, " °C"), Program.D(l.LimPasivo, 0, " %")));
@@ -1476,6 +1632,121 @@ namespace MonitorBateria
 
         // En la prueba de captura la ventana no le quita el foco a lo que se esté usando
         protected override bool ShowWithoutActivation { get { return captura != null; } }
+
+        // Al encender el equipo la ventana no se muestra: queda el icono junto al reloj
+        protected override void SetVisibleCore(bool value)
+        {
+            if (primeraVez && oculta)
+            {
+                value = false;
+                if (!IsHandleCreated) CreateHandle();
+            }
+            primeraVez = false;
+            base.SetVisibleCore(value);
+        }
+
+        // Genera el informe de todas las sesiones con analizar.ps1 (en una ventana que muestra el progreso)
+        void VerInforme()
+        {
+            string ps1 = Path.Combine(Application.StartupPath, "analizar.ps1");
+            if (!File.Exists(ps1))
+            {
+                MessageBox.Show(this, "No encuentro analizar.ps1, que genera el informe.\n\nTiene que estar en la misma carpeta que MonitorBateria.exe:\n" +
+                    Application.StartupPath + "\n\nVuelve a descomprimir el .zip completo en esa carpeta.", "Monitor de batería", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            try
+            {
+                if (procInforme != null && !procInforme.HasExited)
+                {
+                    MessageBox.Show(this, "El informe se está preparando: se abrirá solo en el navegador en cuanto termine.", "Monitor de batería",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+            }
+            catch { }
+            string ps = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+            if (!File.Exists(ps)) ps = "powershell.exe";
+            var si = new ProcessStartInfo(ps, "-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + "\" -Registros \"" + Program.DirRegistros + "\"");
+            si.UseShellExecute = false;   // ventana de consola propia con el progreso
+            si.WorkingDirectory = Application.StartupPath;
+            try { procInforme = Process.Start(si); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "No se pudo abrir PowerShell para generar el informe:\n\n" + ex.Message, "Monitor de batería",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        // Estado de la casilla "Abrir al encender el equipo". Al abrir la ventana, si la carpeta del monitor
+        // se movió, la opción se actualiza para que abra este .exe.
+        void RefrescarInicio(bool alAbrir)
+        {
+            string ruta, modo = AutoInicio.Modo(out ruta);
+            if (alAbrir && modo != "" && !AutoInicio.EsEste(ruta))
+            {
+                try
+                {
+                    if (modo == "registro") AutoInicio.ActivarRegistro();
+                    else if (Program.EsAdmin) AutoInicio.CrearTarea();
+                }
+                catch { }
+                modo = AutoInicio.Modo(out ruta);
+            }
+            cambiandoInicio = true;
+            chkInicio.Checked = modo != "";
+            cambiandoInicio = false;
+            if (modo == "")
+                lblInicio.Text = "Desactivado: el monitor solo graba cuando lo abres tú.";
+            else if (!AutoInicio.EsEste(ruta))
+                lblInicio.Text = "Al encender se abre otra copia del monitor (" + ruta + "). Desmarca y vuelve a marcar la casilla para que se abra esta.";
+            else if (modo == "tarea")
+                lblInicio.Text = "Al encender el equipo se abre solo, con permisos de administrador (mide también los FPS), y se queda junto al reloj.";
+            else
+                lblInicio.Text = "Al encender el equipo se abre solo, sin permisos de administrador (no mide los FPS), y se queda junto al reloj. " +
+                    (Program.EsAdmin ? "Desmarca y vuelve a marcar la casilla para que se abra como administrador."
+                                     : "Para que mida también los FPS: «Reiniciar como administrador» y luego desmarca y vuelve a marcar la casilla.");
+        }
+
+        void CambiarInicio(bool activar)
+        {
+            string ruta, modo = AutoInicio.Modo(out ruta), error = null;
+            try
+            {
+                if (activar)
+                {
+                    // Como administrador: tarea programada que lo abre como administrador sin preguntar.
+                    // Sin administrador (o si la tarea falla): la clave Run del usuario, que no pide permisos.
+                    if (Program.EsAdmin)
+                    {
+                        string fallo = AutoInicio.CrearTarea();
+                        if (fallo != null)
+                        {
+                            AutoInicio.ActivarRegistro();
+                            MessageBox.Show(this, "No se pudo crear la tarea de Windows (" + fallo + ").\n\nSe abrirá al encender el equipo, pero sin permisos de administrador.",
+                                "Monitor de batería", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        }
+                    }
+                    else AutoInicio.ActivarRegistro();
+                }
+                else
+                {
+                    AutoInicio.QuitarRegistro();
+                    if (modo == "tarea")
+                    {
+                        if (Program.EsAdmin) error = AutoInicio.BorrarTarea();
+                        else if (MessageBox.Show(this, "El monitor está puesto para abrirse como administrador al encender el equipo.\n\n" +
+                            "Para quitarlo, Windows te pedirá permiso de administrador.", "Monitor de batería",
+                            MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK || !AutoInicio.ComoAdministrador("quitar"))
+                            error = "Windows no dio permiso de administrador";
+                    }
+                }
+            }
+            catch (Exception ex) { error = ex.Message; }
+            if (error != null)
+                MessageBox.Show(this, "No se pudo cambiar la opción: " + error, "Monitor de batería", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            RefrescarInicio(false);
+        }
 
         void V(string fila, string texto)
         {
@@ -1565,6 +1836,159 @@ namespace MonitorBateria
                 }
                 return Icon.FromHandle(bmp.GetHicon());
             }
+        }
+    }
+
+    // ---------------------------------------------------------------------- abrir al encender el equipo
+
+    // Desactivado por defecto. Hay dos formas, y solo una a la vez:
+    //  - "tarea": tarea programada de Windows al iniciar sesión, con los permisos más altos. Lo abre como
+    //    administrador sin preguntar (mide también los FPS). Crearla o quitarla necesita administrador.
+    //  - "registro": la clave Run del usuario. No necesita permisos, pero lo abre sin administrador.
+    // Las dos lo abren con --inicio: sin ventana, solo el icono junto al reloj.
+    static class AutoInicio
+    {
+        const string ClaveRun = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string ClavePropia = @"Software\MonitorBateria";
+        const string Nombre = "MonitorBateria";
+
+        static string Exe { get { return Application.ExecutablePath; } }
+        static string Argumentos { get { return "--inicio" + (Program.Intervalo != 1 ? " " + Program.Intervalo : ""); } }
+
+        // "" (desactivado), "tarea" o "registro"; ruta = el .exe que se abrirá
+        public static string Modo(out string ruta)
+        {
+            ruta = "";
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(ClavePropia))
+                    if (k != null && Convert.ToString(k.GetValue("AutoInicio")) == "tarea")
+                    {
+                        ruta = Convert.ToString(k.GetValue("AutoInicioRuta"));
+                        return "tarea";
+                    }
+                using (var k = Registry.CurrentUser.OpenSubKey(ClaveRun))
+                {
+                    string cmd = k == null ? "" : Convert.ToString(k.GetValue(Nombre));
+                    if (string.IsNullOrEmpty(cmd)) return "";
+                    // "C:\ruta\MonitorBateria.exe" --inicio
+                    ruta = cmd.StartsWith("\"") && cmd.IndexOf('"', 1) > 0 ? cmd.Substring(1, cmd.IndexOf('"', 1) - 1) : cmd;
+                    return "registro";
+                }
+            }
+            catch { return ""; }
+        }
+
+        public static bool EsEste(string ruta) { return string.Equals(ruta, Exe, StringComparison.OrdinalIgnoreCase); }
+
+        public static void ActivarRegistro()
+        {
+            using (var k = Registry.CurrentUser.CreateSubKey(ClaveRun)) k.SetValue(Nombre, "\"" + Exe + "\" " + Argumentos);
+        }
+
+        public static void QuitarRegistro()
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(ClaveRun, true)) if (k != null) k.DeleteValue(Nombre, false);
+        }
+
+        static void Marcar(string modo, string ruta)
+        {
+            using (var k = Registry.CurrentUser.CreateSubKey(ClavePropia))
+            {
+                if (modo == "") { k.DeleteValue("AutoInicio", false); k.DeleteValue("AutoInicioRuta", false); }
+                else { k.SetValue("AutoInicio", modo); k.SetValue("AutoInicioRuta", ruta); }
+            }
+        }
+
+        // Necesita administrador. Devuelve null si fue bien, o el motivo del fallo.
+        public static string CrearTarea()
+        {
+            string usuario = WindowsIdentity.GetCurrent().Name;
+            string dir = Path.GetDirectoryName(Exe);
+            // Por defecto Windows no abre las tareas con batería y las corta a los 3 días: aquí se quitan esos límites
+            string xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+                "  <RegistrationInfo><Description>Abre el Monitor de batería al iniciar sesión (opción de la ventana del monitor).</Description></RegistrationInfo>\r\n" +
+                "  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + SecurityElement.Escape(usuario) + "</UserId><Delay>PT15S</Delay></LogonTrigger></Triggers>\r\n" +
+                "  <Principals><Principal id=\"Author\"><UserId>" + SecurityElement.Escape(usuario) + "</UserId><LogonType>InteractiveToken</LogonType>" +
+                "<RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n" +
+                "  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
+                "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable>" +
+                "<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>" +
+                "<AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><RunOnlyIfIdle>false</RunOnlyIfIdle><WakeToRun>false</WakeToRun>" +
+                "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>6</Priority></Settings>\r\n" +
+                "  <Actions Context=\"Author\"><Exec><Command>" + SecurityElement.Escape(Exe) + "</Command><Arguments>" + SecurityElement.Escape(Argumentos) +
+                "</Arguments><WorkingDirectory>" + SecurityElement.Escape(dir) + "</WorkingDirectory></Exec></Actions>\r\n" +
+                "</Task>\r\n";
+            string archivo = Path.Combine(Path.GetTempPath(), "monitorbateria_tarea.xml");
+            try
+            {
+                File.WriteAllText(archivo, xml, Encoding.Unicode);
+                int r = Schtasks("/Create /TN \"" + Nombre + "\" /XML \"" + archivo + "\" /F");
+                if (r != 0) return "schtasks devolvió " + r;
+            }
+            finally { try { File.Delete(archivo); } catch { } }
+            QuitarRegistro();   // una sola forma a la vez
+            Marcar("tarea", Exe);
+            return null;
+        }
+
+        // Necesita administrador. Devuelve null si fue bien (también si la tarea ya no existía).
+        public static string BorrarTarea()
+        {
+            if (Schtasks("/Query /TN \"" + Nombre + "\"") == 0)
+            {
+                int r = Schtasks("/Delete /TN \"" + Nombre + "\" /F");
+                if (r != 0) return "schtasks devolvió " + r;
+            }
+            Marcar("", "");
+            return null;
+        }
+
+        static int Schtasks(string argumentos)
+        {
+            var si = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"), argumentos);
+            si.UseShellExecute = false;
+            si.CreateNoWindow = true;
+            si.RedirectStandardOutput = true;
+            si.RedirectStandardError = true;
+            using (var p = Process.Start(si))
+            {
+                p.OutputDataReceived += (s, e) => { };
+                p.ErrorDataReceived += (s, e) => { };
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                if (!p.WaitForExit(30000)) { try { p.Kill(); } catch { } return -1; }
+                return p.ExitCode;
+            }
+        }
+
+        // MonitorBateria.exe --autoinicio=activar|quitar, lanzado con permisos de administrador
+        public static int Ayudante(string accion)
+        {
+            try
+            {
+                string error = accion == "activar" ? CrearTarea() : accion == "quitar" ? BorrarTarea() : "acción desconocida";
+                return error == null ? 0 : 1;
+            }
+            catch { return 1; }
+        }
+
+        // Lanza el ayudante pidiendo permisos de administrador (Windows pregunta). true si terminó bien.
+        public static bool ComoAdministrador(string accion)
+        {
+            var si = new ProcessStartInfo(Exe, "--autoinicio=" + accion + (Program.Intervalo != 1 ? " " + Program.Intervalo : ""));
+            si.UseShellExecute = true;
+            si.Verb = "runas";
+            try
+            {
+                using (var p = Process.Start(si))
+                {
+                    if (p == null || !p.WaitForExit(60000)) return false;
+                    return p.ExitCode == 0;
+                }
+            }
+            catch (Win32Exception) { return false; }   // se canceló el aviso de Windows
         }
     }
 
@@ -1804,6 +2228,7 @@ namespace MonitorBateria
         uint tag;
         readonly IntPtr bufIn = Marshal.AllocHGlobal(64), bufOut = Marshal.AllocHGlobal(64);
         bool tempSoportada = true;
+        DateTime proximoAbrir = DateTime.MinValue;
         public uint Disenada, Completa, Ciclos;
         public string Quimica = "";
 
@@ -1876,7 +2301,13 @@ namespace MonitorBateria
         public bool LeerEstado(out uint estado, out uint capacidad, out uint voltaje, out int tasa)
         {
             estado = 0; capacidad = 0; voltaje = 0; tasa = 0;
-            if (!Abierta && !Abrir()) return false;
+            if (!Abierta)
+            {
+                // Volver a buscar la batería cuesta: como mucho cada 5 s mientras no responda
+                if (DateTime.UtcNow < proximoAbrir) return false;
+                proximoAbrir = DateTime.UtcNow.AddSeconds(5);
+                if (!Abrir()) return false;
+            }
             for (int i = 0; i < 20; i += 4) Marshal.WriteInt32(bufIn, i, 0);
             Marshal.WriteInt32(bufIn, 0, (int)tag);   // BATTERY_WAIT_STATUS con espera 0
             int r;
@@ -1962,13 +2393,17 @@ namespace MonitorBateria
         volatile string ultima;
         long ultimaTicks;
         int lineas;
-        bool conInstantaneo = true;
+        bool conInstantaneo = true, noDisponible;
         DateTime proximoIntento = DateTime.MinValue;
 
         public Nvidia(IntPtr job) { this.job = job; }
 
+        // Sin nvidia-smi (equipo sin GPU NVIDIA): no se vuelve a intentar
+        public bool NoDisponible { get { return noDisponible; } }
+
         public void Asegurar(int intervaloMs)
         {
+            if (noDisponible) return;
             try { if (p != null && !p.HasExited) return; } catch { }
             if (p != null && lineas == 0) conInstantaneo = false;   // terminó sin dar datos: probar sin el campo nuevo
             if (DateTime.Now < proximoIntento) return;
@@ -1999,6 +2434,7 @@ namespace MonitorBateria
                 nuevo.BeginErrorReadLine();
                 p = nuevo;
             }
+            catch (Win32Exception ex) { p = null; if (ex.NativeErrorCode == 2) noDisponible = true; }   // 2: no existe el archivo
             catch { p = null; }
         }
 
